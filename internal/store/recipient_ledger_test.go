@@ -397,6 +397,30 @@ func TestRecipientLedgerLimitAndPeriodContract(t *testing.T) {
 		}
 	})
 }
+
+func TestRecipientAllowanceRefusalLeavesOnlyAdmittedReservations(t *testing.T) {
+	withTempDatabase(t, func(ctx context.Context, db *sql.DB) {
+		s, p := recipientFixture(t, ctx, db, sql.NullInt64{Int64: 1, Valid: true})
+		rejected, admitted := uuid.NewString(), uuid.NewString()
+		if err := s.RunInTx(ctx, func(tx *Store) error {
+			_, err := tx.ReserveRecipients(ctx, p.OrgID, p.PeriodID, rejected, 2)
+			if !errors.Is(err, ErrRecipientAllowanceExhausted) {
+				return fmt.Errorf("two recipients with one unit available: %v", err)
+			}
+			_, err = tx.ReserveRecipients(ctx, p.OrgID, p.PeriodID, admitted, 1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertRecipientCounters(t, ctx, db, p, 1, 0)
+		if _, err := recipientReserve(ctx, s, p, rejected, 2); !errors.Is(err, ErrRecipientAllowanceExhausted) {
+			t.Fatalf("replayed refusal: got %v, want exhausted allowance", err)
+		}
+		if state, err := recipientReserve(ctx, s, p, admitted, 1); err != nil || state != "reserved" {
+			t.Fatalf("replayed admission: state=%q err=%v", state, err)
+		}
+	})
+}
 func TestRecipientLedgerMigrationAndConstraints(t *testing.T) {
 	withTempDatabase(t, func(ctx context.Context, db *sql.DB) {
 		if err := MigrateUpToCore(ctx, db, 29); err != nil {

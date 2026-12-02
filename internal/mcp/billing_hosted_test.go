@@ -9,12 +9,75 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/santhosh-tekuri/jsonschema/v5"
+
 	"neuralmail/internal/auth"
 	"neuralmail/internal/entitlements"
 	"neuralmail/internal/localauth"
 )
 
 const hostedTestIntent = "11111111-1111-4111-8111-111111111111"
+
+func TestHostedBillingStatesMatchPublishedSchemas(t *testing.T) {
+	const origin = "https://billing.example"
+	// Each row is a public contract expectation independent of the runtime's state lists.
+	states := []struct {
+		state   string
+		upgrade bool
+		status  bool
+	}{
+		{"none", false, true},
+		{"needs_owner", true, false},
+		{"awaiting_owner", true, true},
+		{"session_prepared", true, true},
+		{"session_open", true, true},
+		{"provider_unknown", true, true},
+		{"quarantined", false, true},
+		{"active", false, true},
+		{"cleanup_required", false, true},
+		{"terminal", false, true},
+		{"not_a_state", false, false},
+	}
+	compile := func(descriptor toolDescriptor) *jsonschema.Schema {
+		t.Helper()
+		schema, err := jsonschema.CompileString("https://example.invalid/tool.json", rawJSON(sdkTool(descriptor).OutputSchema))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return schema
+	}
+	upgradeSchema := compile(billingUpgradeToolDescriptor())
+	statusSchema := compile(billingStatusToolDescriptor())
+	for _, row := range states {
+		t.Run(row.state, func(t *testing.T) {
+			uri := origin + "/billing/upgrade?intent=" + hostedTestIntent
+			if row.state == "needs_owner" {
+				uri = origin + "/billing/pairing?pairing_id=" + hostedTestIntent
+			}
+			upgrade := BillingUpgradeResult{ResultType: "complete", State: row.state, OfferID: starterOfferID, UpgradeURL: uri}
+			status := BillingStatusResult{ResultType: "complete", HostedState: row.state}
+			for _, tool := range []struct {
+				name     string
+				result   any
+				schema   *jsonschema.Schema
+				accepted bool
+				want     bool
+			}{
+				{"upgrade", upgrade, upgradeSchema, validateBillingUpgradeResult(upgrade, origin) == nil, row.upgrade},
+				{"status", status, statusSchema, ValidHostedBillingStatus(status), row.status},
+			} {
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(rawJSON(tool.result)), &payload); err != nil {
+					t.Fatal(err)
+				}
+				matchesSchema := tool.schema.Validate(payload) == nil
+				if tool.accepted != tool.want || matchesSchema != tool.want {
+					t.Errorf("%s: runtime=%t, published schema=%t, want=%t", tool.name, tool.accepted, matchesSchema, tool.want)
+				}
+			}
+		})
+	}
+}
 
 type recordingHostedBilling struct {
 	caller BillingCaller

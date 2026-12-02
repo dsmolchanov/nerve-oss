@@ -229,11 +229,9 @@ func (s *Store) RecipientAdmissionPeriod(ctx context.Context, org string) (perio
 	return "", false, nil
 }
 
-// ReserveRecipients is an opt-in primitive. Its caller must establish outbox
-// ownership and all live lifecycle/policy
-// fences and insert the outbox row in this same transaction. The org-period row
-// serializes accounting; callers must propagate errors to roll back the whole
-// transaction. Replays retain their original terminal state and never re-charge.
+// ReserveRecipients shares the enqueue transaction and its lifecycle/policy
+// checks. An admission refusal leaves no reservation or charge. The caller
+// still rolls back the outbox insert on failure. Replays keep their stored state.
 func (s *Store) ReserveRecipients(ctx context.Context, org, period, outbox string, count int64) (string, error) {
 	if err := s.requireTx(); err != nil {
 		return "", err
@@ -268,8 +266,12 @@ func (s *Store) ReserveRecipients(ctx context.Context, org, period, outbox strin
 	if !active {
 		return "", ErrRecipientPeriodUnavailable
 	}
-	// Insert first: concurrent attempts to bind one outbox to different periods
-	// cannot modify counters unless they won the unique reservation identity.
+	// Claim before charging: one outbox can race across two period locks.
+	// Keep the claim reversible until the final limit and expiry check.
+	const releaseClaim = "RELEASE SAVEPOINT recipient_claim"
+	if _, err := s.q.ExecContext(ctx, "SAVEPOINT recipient_claim"); err != nil {
+		return "", err
+	}
 	result, err := s.q.ExecContext(ctx, `INSERT INTO recipient_reservations(org_id,outbox_id,period_id,recipient_count)
   VALUES ($1,$2,$3,$4) ON CONFLICT (org_id,outbox_id) DO NOTHING`, org, outbox, period, count)
 	if err != nil {
@@ -280,6 +282,9 @@ func (s *Store) ReserveRecipients(ctx context.Context, org, period, outbox strin
 		return "", err
 	}
 	if n != 1 {
+		if _, err := s.q.ExecContext(ctx, releaseClaim); err != nil {
+			return "", err
+		}
 		return "", ErrRecipientLedgerConflict
 	}
 	// The initial SELECT may evaluate time before waiting on an unchanged row.
@@ -294,6 +299,14 @@ func (s *Store) ReserveRecipients(ctx context.Context, org, period, outbox strin
 	}
 	n, err = result.RowsAffected()
 	if err != nil {
+		return "", err
+	}
+	if n != 1 {
+		if _, err := s.q.ExecContext(ctx, "ROLLBACK TO SAVEPOINT recipient_claim"); err != nil {
+			return "", err
+		}
+	}
+	if _, err := s.q.ExecContext(ctx, releaseClaim); err != nil {
 		return "", err
 	}
 	if n != 1 {

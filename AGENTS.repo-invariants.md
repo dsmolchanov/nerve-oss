@@ -252,3 +252,15 @@ makes a review loop unable to terminate.
   unbounded invocation substitutes for complete qualification. Enforced by
   `scripts/ci/test_sync_cloud_owned_fixtures.py` (actual shell, failure and
   deadline mutations) and `scripts/ci/test_sync_cloud_utility_collector.py`.
+
+- Do the published success schemas for hosted billing upgrade and status
+  accept exactly the state names validated by their respective runtime paths?
+  The pairing invitation state `needs_owner` belongs to the upgrade result.
+  Enforced by `TestHostedBillingStatesMatchPublishedSchemas` in
+  `internal/mcp/billing_hosted_test.go`, which compiles both SDK tool schemas.
+
+- Do both Resend metadata consumers (outbound send receipts and inbound
+  attachment descriptors) bound the response before decoding JSON and reject
+  interrupted reads? Attachment errors retain the HTTP status or typed
+  retention classification while discarding provider detail. Enforced by
+  `TestResendMetadataResponsesAreBounded` and `TestResendAttachmentErrorsUseOnlyStatus`.

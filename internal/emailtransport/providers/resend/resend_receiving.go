@@ -135,13 +135,17 @@ func (c *ReceivingClient) GetAttachment(ctx context.Context, emailID, attachment
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%w (retention may have expired): %s", ErrAttachmentNotFound, strings.TrimSpace(string(body)))
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("resend attachment: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
+		// The status alone determines retention and retry handling.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxReceivingErrorResponseBytes))
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("%w (retention may have expired)", ErrAttachmentNotFound)
+		}
+		return nil, fmt.Errorf("resend attachment: status=%d", resp.StatusCode)
+	}
+	body, err := readResendMetadata(resp.Body)
+	if err != nil {
+		return nil, err
 	}
 
 	var dl AttachmentDownload

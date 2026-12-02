@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -42,11 +43,8 @@ func billingStatusToolDescriptor() toolDescriptor {
 		Description: "Read the authenticated organization's durable hosted paid tier billing state",
 		InputSchema: inputObject(map[string]any{}),
 		OutputShape: outputObject(map[string]any{
-			"resultType": map[string]any{"type": "string", "const": "complete"},
-			"hosted_state": map[string]any{"type": "string", "enum": []string{
-				"none", "needs_owner", "awaiting_owner", "session_prepared", "session_open", "provider_unknown",
-				"quarantined", "active", "cleanup_required", "terminal",
-			}},
+			"resultType":           map[string]any{"type": "string", "const": "complete"},
+			"hosted_state":         map[string]any{"type": "string", "enum": hostedStatusStates()},
 			"starter_active":       map[string]any{"type": "boolean"},
 			"active_tier":          map[string]any{"type": "string", "enum": []string{"", "starter", "growth", "scale"}},
 			"tier_change_state":    map[string]any{"type": "string", "enum": []string{"awaiting_owner", "attempt_prepared", "provider_unknown", "pending_payment", "operator_review", "applied", "terminal"}},
@@ -92,7 +90,7 @@ func invokeBillingStatusTool(ctx context.Context, provisioner HostedBillingProvi
 // An active tier requires committed active hosted state; StarterActive remains
 // true only for Starter, never as a generic flag for another paid tier.
 func ValidHostedBillingStatus(result BillingStatusResult) bool {
-	if result.ResultType != "complete" || !validHostedStatusState(result.HostedState) {
+	if result.ResultType != "complete" || !slices.Contains(hostedStatusStates(), result.HostedState) {
 		return false
 	}
 	switch result.ActiveTier {
@@ -127,13 +125,10 @@ func ValidHostedBillingStatus(result BillingStatusResult) bool {
 	return result.StarterActive == (result.ActiveTier == "starter") && (result.ActiveTier == "" || result.HostedState == "active")
 }
 
-func validHostedStatusState(state string) bool {
-	switch state {
-	case "none", "awaiting_owner", "session_prepared", "session_open", "provider_unknown",
-		"quarantined", "active", "cleanup_required", "terminal":
-		return true
-	default:
-		return false
+func hostedStatusStates() []string {
+	return []string{
+		"none", "awaiting_owner", "session_prepared", "session_open", "provider_unknown",
+		"quarantined", "active", "cleanup_required", "terminal",
 	}
 }
 
@@ -156,10 +151,8 @@ func billingUpgradeToolDescriptor() toolDescriptor {
 			"idempotency_key": boundedStringProperty(1, 128),
 		}, "idempotency_key"),
 		OutputShape: outputObject(map[string]any{
-			"resultType": map[string]any{"type": "string", "const": "complete"},
-			"state": map[string]any{"type": "string", "enum": []string{
-				"awaiting_owner", "session_prepared", "session_open", "provider_unknown",
-			}},
+			"resultType":  map[string]any{"type": "string", "const": "complete"},
+			"state":       map[string]any{"type": "string", "enum": billingUpgradeStates()},
 			"offer_id":    map[string]any{"type": "string", "const": starterOfferID},
 			"upgrade_url": map[string]any{"type": "string", "format": "uri", "maxLength": 2048},
 		}, "resultType", "state", "offer_id", "upgrade_url"),
@@ -228,7 +221,7 @@ func decodeBillingUpgradeArguments(arguments json.RawMessage, target *BillingUpg
 }
 
 func validateBillingUpgradeResult(result BillingUpgradeResult, dashboardBaseURL string) error {
-	if result.ResultType != "complete" || !validBillingUpgradeState(result.State) ||
+	if result.ResultType != "complete" || !slices.Contains(billingUpgradeStates(), result.State) ||
 		result.OfferID != starterOfferID || len(result.UpgradeURL) > 2048 {
 		return errors.New("invalid billing upgrade result")
 	}
@@ -260,13 +253,8 @@ func validateBillingUpgradeResult(result BillingUpgradeResult, dashboardBaseURL 
 	return nil
 }
 
-func validBillingUpgradeState(state string) bool {
-	switch state {
-	case "needs_owner", "awaiting_owner", "session_prepared", "session_open", "provider_unknown":
-		return true
-	default:
-		return false
-	}
+func billingUpgradeStates() []string {
+	return []string{"needs_owner", "awaiting_owner", "session_prepared", "session_open", "provider_unknown"}
 }
 
 func validBillingDashboardOrigin(value string) bool {

@@ -144,10 +144,10 @@ func (a *OutboundAdapter) SendMessage(ctx context.Context, msg emailtransport.Ou
 			return "", err
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			respBody, readErr := io.ReadAll(resp.Body)
+			respBody, readErr := readResendMetadata(resp.Body)
 			resp.Body.Close()
 			if readErr != nil {
-				return "", errors.New("read resend send response")
+				return "", readErr
 			}
 			var parsed struct {
 				ID string `json:"id"`
