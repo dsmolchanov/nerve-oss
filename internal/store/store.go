@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -26,6 +27,10 @@ type Store struct {
 	// observed to disagree with the startup decision, this process refuses
 	// outbox work rather than re-deciding mid-flight.
 	drift *atomic.Bool
+	// approvalSchema records whether the live Core schema carries Core 0033
+	// outbound approval tables and outbox_messages.approval_id. Shared by
+	// pointer across scoped transaction stores; nil until explicitly refreshed.
+	approvalSchema *atomic.Bool
 }
 
 type queryer interface {
@@ -140,6 +145,7 @@ type Thread struct {
 
 type Message struct {
 	ID                string
+	OrgID             string
 	InboxID           string
 	ThreadID          string
 	Direction         string
@@ -307,7 +313,159 @@ func (s *Store) RunAsOrg(ctx context.Context, orgID string, fn func(scoped *Stor
 		return err
 	}
 
-	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift}
+	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift, approvalSchema: s.approvalSchema}
+	if err := fn(scoped); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func parseCanonicalUUID(raw string) (string, error) {
+	parsed, err := uuid.Parse(raw)
+	if err != nil || parsed == uuid.Nil {
+		return "", errors.New("invalid canonical uuid")
+	}
+	canonical := parsed.String()
+	if canonical != raw {
+		return "", errors.New("uuid must be lowercase canonical form")
+	}
+	return canonical, nil
+}
+
+// RunInApprovalScope runs fn inside a transaction with transaction-local
+// PostgreSQL RLS settings bound to non-Cloud OSS mode and validated canonical
+// (orgID, inboxID) UUIDs. When invoked inside an existing transaction, previous
+// settings are saved and restored; any setup or restore failure aborts the
+// enclosing transaction so an unknown scope can never commit.
+func (s *Store) RunInApprovalScope(ctx context.Context, orgID, inboxID string, fn func(scoped *Store) error) error {
+	if fn == nil {
+		return errors.New("approval scope callback is required")
+	}
+	canonicalOrg, err := parseCanonicalUUID(orgID)
+	if err != nil {
+		return fmt.Errorf("approval scope org_id: %w", err)
+	}
+	canonicalInbox, err := parseCanonicalUUID(inboxID)
+	if err != nil {
+		return fmt.Errorf("approval scope inbox_id: %w", err)
+	}
+	if s.inTx {
+		rollback, ok := s.q.(interface{ Rollback() error })
+		if !ok {
+			return ErrTenantScopeRestoreFailed
+		}
+		abortScope := func(stage string, cause error) error {
+			rollbackErr := rollback.Rollback()
+			return fmt.Errorf("%w: %s: %v (rollback: %v)",
+				ErrTenantScopeRestoreFailed, stage, cause, rollbackErr)
+		}
+		var previousMode, previousOrg, previousInbox string
+		if err := s.q.QueryRowContext(ctx, `SELECT coalesce(current_setting('app.cloud_mode', true), ''),
+  coalesce(current_setting('app.current_org_id', true), ''),
+  coalesce(current_setting('app.approval_inbox_id', true), '')`).Scan(&previousMode, &previousOrg, &previousInbox); err != nil {
+			return err
+		}
+		if _, err := s.q.ExecContext(ctx, `SELECT set_config('app.cloud_mode', 'false', true)`); err != nil {
+			return abortScope("set approval cloud mode", err)
+		}
+		if _, err := s.q.ExecContext(ctx, `SELECT set_config('app.current_org_id', $1, true)`, canonicalOrg); err != nil {
+			return abortScope("set approval organization", err)
+		}
+		if _, err := s.q.ExecContext(ctx, `SELECT set_config('app.approval_inbox_id', $1, true)`, canonicalInbox); err != nil {
+			return abortScope("set approval inbox", err)
+		}
+		callbackErr := fn(s)
+		_, inboxRestoreErr := s.q.ExecContext(ctx, `SELECT set_config('app.approval_inbox_id', $1, true)`, previousInbox)
+		_, orgRestoreErr := s.q.ExecContext(ctx, `SELECT set_config('app.current_org_id', $1, true)`, previousOrg)
+		_, modeRestoreErr := s.q.ExecContext(ctx, `SELECT set_config('app.cloud_mode', $1, true)`, previousMode)
+		if inboxRestoreErr != nil || orgRestoreErr != nil || modeRestoreErr != nil {
+			return abortScope("restore approval scope", fmt.Errorf("inbox=%v org=%v mode=%v",
+				inboxRestoreErr, orgRestoreErr, modeRestoreErr))
+		}
+		return callbackErr
+	}
+	if s.db == nil {
+		return errors.New("store database is not configured")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.cloud_mode', 'false', true)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.current_org_id', $1, true)`, canonicalOrg); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.approval_inbox_id', $1, true)`, canonicalInbox); err != nil {
+		return err
+	}
+
+	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift, approvalSchema: s.approvalSchema}
+	if err := fn(scoped); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RunInApprovalFenceScope runs fn inside a transaction with app.cloud_mode set
+// to 'false' transaction-locally for non-inbox-scoped operations on
+// approval_runtime_fence and approval_worker_leases.
+func (s *Store) RunInApprovalFenceScope(ctx context.Context, fn func(scoped *Store) error) error {
+	if fn == nil {
+		return errors.New("approval fence scope callback is required")
+	}
+	if s.inTx {
+		rollback, ok := s.q.(interface{ Rollback() error })
+		if !ok {
+			return ErrTenantScopeRestoreFailed
+		}
+		abortScope := func(stage string, cause error) error {
+			rollbackErr := rollback.Rollback()
+			return fmt.Errorf("%w: %s: %v (rollback: %v)",
+				ErrTenantScopeRestoreFailed, stage, cause, rollbackErr)
+		}
+		var previousMode string
+		if err := s.q.QueryRowContext(ctx, `SELECT coalesce(current_setting('app.cloud_mode', true), '')`).Scan(&previousMode); err != nil {
+			return err
+		}
+		if _, err := s.q.ExecContext(ctx, `SELECT set_config('app.cloud_mode', 'false', true)`); err != nil {
+			return abortScope("set approval fence cloud mode", err)
+		}
+		callbackErr := fn(s)
+		if _, modeRestoreErr := s.q.ExecContext(ctx, `SELECT set_config('app.cloud_mode', $1, true)`, previousMode); modeRestoreErr != nil {
+			return abortScope("restore approval fence scope", modeRestoreErr)
+		}
+		return callbackErr
+	}
+	if s.db == nil {
+		return errors.New("store database is not configured")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.cloud_mode', 'false', true)`); err != nil {
+		return err
+	}
+
+	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift, approvalSchema: s.approvalSchema}
 	if err := fn(scoped); err != nil {
 		return err
 	}
@@ -331,7 +489,7 @@ func (s *Store) withTx(ctx context.Context, fn func(*Store) error) error {
 	}
 	defer tx.Rollback()
 
-	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift}
+	scoped := &Store{db: s.db, q: tx, inTx: true, fence: s.fence, drift: s.drift, approvalSchema: s.approvalSchema}
 	if err := fn(scoped); err != nil {
 		return err
 	}

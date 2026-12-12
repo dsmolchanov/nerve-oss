@@ -13,6 +13,10 @@ import (
 // epoch and provider-start fence columns to outbox_messages.
 const CoreOutboundFenceVersion int64 = 29
 
+// CoreApprovalSchemaVersion is the Core migration that adds outbound approval
+// tables and outbox_messages.approval_id.
+const CoreApprovalSchemaVersion int64 = 33
+
 // The four Core 0029 columns. Every adapted statement is asserted against this
 // list so an edit that reintroduces one on the pre-fence path fails a test
 // rather than a production query.
@@ -300,4 +304,109 @@ func newEnabledFence() *atomic.Bool {
 	fence := new(atomic.Bool)
 	fence.Store(true)
 	return fence
+}
+
+const (
+	preApprovalClaimGuard  = "(SELECT to_regclass('public.outbound_approvals') IS NULL)"
+	approvalClaimExclusion = "outbox.approval_id IS NULL"
+	approvalClaimAnchor    = "\n\t\t\tORDER BY outbox.next_attempt_at ASC"
+)
+
+// approvalSchemaAvailable reports whether the live Core schema has reached
+// CoreApprovalSchemaVersion (0033) using the same applied-version scan as
+// outboundFenceAvailable.
+func approvalSchemaAvailable(ctx context.Context, q queryer) (bool, error) {
+	var present bool
+	if err := q.QueryRowContext(ctx,
+		`SELECT to_regclass('public.schema_migrations_core') IS NOT NULL`).Scan(&present); err != nil {
+		return false, err
+	}
+	if !present {
+		return false, errors.New("core migration history is absent: approval schema capability is undetermined")
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT version_id, is_applied FROM schema_migrations_core ORDER BY id DESC`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	seen := make(map[int64]struct{})
+	for rows.Next() {
+		var version int64
+		var applied bool
+		if err := rows.Scan(&version, &applied); err != nil {
+			return false, err
+		}
+		if _, ok := seen[version]; ok {
+			continue
+		}
+		seen[version] = struct{}{}
+		if applied {
+			return version >= CoreApprovalSchemaVersion, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, errors.New("core migration history has no applied version: approval schema capability is undetermined")
+}
+
+// RefreshApprovalSchemaCapability records whether the live Core schema carries
+// Core 0033 outbound approvals. Call after startup migrations settle.
+func (s *Store) RefreshApprovalSchemaCapability(ctx context.Context) error {
+	if s.approvalSchema == nil {
+		s.approvalSchema = new(atomic.Bool)
+	}
+	if s.drift == nil {
+		s.drift = new(atomic.Bool)
+	}
+	available, err := approvalSchemaAvailable(ctx, s.q)
+	if err != nil {
+		s.approvalSchema.Store(false)
+		return err
+	}
+	s.approvalSchema.Store(available)
+	return nil
+}
+
+// HasApprovalSchema reports whether Core 0033 approval schema capability was
+// recorded on this Store.
+func (s *Store) HasApprovalSchema() bool {
+	if s.approvalSchema == nil {
+		return false
+	}
+	return s.approvalSchema.Load()
+}
+
+// resolveApprovalSchema returns the recorded Core 0033 capability when
+// RefreshApprovalSchemaCapability has been called, or probes the live schema
+// through the caller's queryer when uninitialized so Core 33 databases always
+// enforce approval_id IS NULL while Core 28/29 databases never reference
+// approval_id.
+func (s *Store) resolveApprovalSchema(ctx context.Context) (bool, error) {
+	if s.approvalSchema != nil {
+		return s.approvalSchema.Load(), nil
+	}
+	var exists bool
+	if err := s.q.QueryRowContext(ctx,
+		`SELECT to_regclass('public.outbound_approvals') IS NOT NULL`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// withApprovalClaimExclusion splices the Core 0033 approval_id exclusion into
+// legacy ClaimOutboxMessages SQL. When hasApproval is true, legacy claimers
+// exclude approval-backed rows directly via outbox.approval_id IS NULL; when
+// false, an in-statement drift guard ensures an online upgrade to Core 33
+// cannot be bypassed without referencing approval_id on pre-33 schemas.
+func withApprovalClaimExclusion(hasApproval bool, statement string) string {
+	clause := preApprovalClaimGuard
+	if hasApproval {
+		clause = approvalClaimExclusion
+	}
+	if !strings.Contains(statement, approvalClaimAnchor) {
+		panic("withApprovalClaimExclusion: missing ORDER BY anchor in outbox claim SQL")
+	}
+	return strings.Replace(statement, approvalClaimAnchor, "\n\t\t\tAND "+clause+approvalClaimAnchor, 1)
 }

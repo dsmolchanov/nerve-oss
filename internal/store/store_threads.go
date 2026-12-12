@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func (s *Store) ListThreads(ctx context.Context, inboxID string, status string, limit int) ([]Thread, error) {
@@ -231,6 +232,102 @@ func (s *Store) InsertMessage(ctx context.Context, msg Message) (string, error) 
 		return "", err
 	}
 	return id, nil
+}
+
+// InsertApprovedOutboundMessage strictly inserts one approved outbound message
+// inside the caller's transaction with no ON CONFLICT DO UPDATE upsert. Any
+// unique collision (23505) maps to ErrApprovalDispatchConflict so an existing
+// message's thread_id can never be reassigned.
+func (s *Store) InsertApprovedOutboundMessage(ctx context.Context, msg Message) (string, error) {
+	if err := s.requireTx(); err != nil {
+		return "", err
+	}
+	if _, err := parseCanonicalUUID(msg.ID); err != nil {
+		return "", fmt.Errorf("approved outbound message id: %w", err)
+	}
+	if _, err := parseCanonicalUUID(msg.OrgID); err != nil {
+		return "", fmt.Errorf("approved outbound message org_id: %w", err)
+	}
+	if _, err := parseCanonicalUUID(msg.InboxID); err != nil {
+		return "", fmt.Errorf("approved outbound message inbox_id: %w", err)
+	}
+	if _, err := parseCanonicalUUID(msg.ThreadID); err != nil {
+		return "", fmt.Errorf("approved outbound message thread_id: %w", err)
+	}
+	if msg.Direction != "outbound" {
+		return "", fmt.Errorf("approved outbound message direction must be outbound, got %q", msg.Direction)
+	}
+	if msg.ProviderMessageID != msg.ID {
+		return "", errors.New("approved outbound message provider_message_id must equal id")
+	}
+	if msg.HTML != "" {
+		return "", errors.New("approved outbound message forbids html")
+	}
+
+	createdAt := msg.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	fromJSON, err := json.Marshal(msg.From)
+	if err != nil {
+		return "", fmt.Errorf("marshal from participant: %w", err)
+	}
+	toList := msg.To
+	if toList == nil {
+		toList = []Participant{}
+	}
+	toJSON, err := json.Marshal(toList)
+	if err != nil {
+		return "", fmt.Errorf("marshal to participants: %w", err)
+	}
+	ccList := msg.CC
+	if ccList == nil {
+		ccList = []Participant{}
+	}
+	ccJSON, err := json.Marshal(ccList)
+	if err != nil {
+		return "", fmt.Errorf("marshal cc participants: %w", err)
+	}
+
+	var refs any
+	if len(msg.References) > 0 {
+		refs = msg.References
+	}
+
+	var returnedID, returnedThreadID string
+	err = s.q.QueryRowContext(ctx, `
+		INSERT INTO messages (
+			id, inbox_id, org_id, thread_id, direction,
+			subject, text, html, created_at,
+			provider_message_id, internet_message_id,
+			from_json, to_json, cc_json,
+			in_reply_to, "references", received_email_id
+		)
+		VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9,
+			$10, nullif($11, ''),
+			$12, $13, $14,
+			nullif($15, ''), $16, nullif($17, '')
+		)
+		RETURNING id::text, thread_id::text
+	`, msg.ID, msg.InboxID, msg.OrgID, msg.ThreadID, msg.Direction,
+		msg.Subject, msg.Text, msg.HTML, createdAt,
+		msg.ProviderMessageID, msg.InternetMessageID,
+		string(fromJSON), string(toJSON), string(ccJSON),
+		msg.InReplyTo, refs, msg.ReceivedEmailID).Scan(&returnedID, &returnedThreadID)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return "", fmt.Errorf("%w: %s", ErrApprovalDispatchConflict, pgErr.ConstraintName)
+		}
+		return "", err
+	}
+	if returnedID != msg.ID || returnedThreadID != msg.ThreadID {
+		return "", fmt.Errorf("%w: returned (%s,%s) != expected (%s,%s)", ErrApprovalDispatchConflict, returnedID, returnedThreadID, msg.ID, msg.ThreadID)
+	}
+	return returnedID, nil
 }
 
 func (s *Store) EnsureThread(ctx context.Context, inboxID string, providerThreadID string, subject string, participants []Participant) (string, error) {

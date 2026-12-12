@@ -14,7 +14,56 @@ import (
 
 var ErrForbidden = errors.New("local inbox access denied")
 
-type Identity struct{ InboxIDs []string }
+// Role classifies an OSS local principal for capability and approval checks.
+type Role string
+
+const (
+	RoleOwner      Role = "owner"
+	RoleAgent      Role = "agent"
+	RoleOperatorRO Role = "operator_ro"
+	RoleOperator   Role = "operator"
+	RoleDenied     Role = "denied"
+)
+
+// ParseRole maps a configured role string to a typed Role. An empty string
+// returns "" so callers can apply a context-specific default; any unrecognized
+// non-empty value fails closed as RoleDenied.
+func ParseRole(raw string) Role {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case string(RoleOwner):
+		return RoleOwner
+	case string(RoleAgent):
+		return RoleAgent
+	case string(RoleOperatorRO):
+		return RoleOperatorRO
+	case string(RoleOperator):
+		return RoleOperator
+	case string(RoleDenied):
+		return RoleDenied
+	default:
+		return RoleDenied
+	}
+}
+
+// Valid reports whether r is one of the defined OSS localauth roles.
+func (r Role) Valid() bool {
+	switch r {
+	case RoleOwner, RoleAgent, RoleOperatorRO, RoleOperator, RoleDenied:
+		return true
+	default:
+		return false
+	}
+}
+
+type Identity struct {
+	ActorID      string
+	Role         Role
+	InboxIDs     []string
+	OrgID        string
+	CanReconcile bool
+}
 type identityKey struct{}
 
 func FromContext(ctx context.Context) (Identity, bool) {
@@ -47,7 +96,15 @@ func Authenticate(cfg config.Config, r *http.Request) (context.Context, error) {
 	}
 	for _, key := range cfg.Security.LocalAPIKeys {
 		if matches(key.Token) {
-			return WithIdentity(r.Context(), Identity{InboxIDs: append([]string(nil), key.InboxIDs...)}), nil
+			role := ParseRole(key.Role)
+			if role == "" {
+				role = RoleAgent
+			}
+			return WithIdentity(r.Context(), Identity{
+				ActorID:  strings.TrimSpace(key.ActorID),
+				Role:     role,
+				InboxIDs: append([]string(nil), key.InboxIDs...),
+			}), nil
 		}
 	}
 	return nil, ErrForbidden

@@ -116,13 +116,23 @@ type Config struct {
 		Timeout      time.Duration `yaml:"timeout"`
 	} `yaml:"hybrid"`
 	Security struct {
-		APIKey                  string        `yaml:"api_key"`
-		LocalAPIKeys            []LocalAPIKey `yaml:"local_api_keys"`
-		AllowUnauthenticated    bool          `yaml:"allow_unauthenticated"`
-		TokenSigningKey         string        `yaml:"token_signing_key"`
-		AllowOutbound           bool          `yaml:"allow_outbound"`
-		AllowSendWithWarnings   bool          `yaml:"allow_send_with_warnings"`
-		OutboundDomainAllowlist []string      `yaml:"outbound_domain_allowlist"`
+		APIKey                  string           `yaml:"api_key"`
+		LocalAPIKeys            []LocalAPIKey    `yaml:"local_api_keys"`
+		AllowUnauthenticated    bool             `yaml:"allow_unauthenticated"`
+		TokenSigningKey         string           `yaml:"token_signing_key"`
+		AllowOutbound           bool             `yaml:"allow_outbound"`
+		AllowSendWithWarnings   bool             `yaml:"allow_send_with_warnings"`
+		OutboundDomainAllowlist []string         `yaml:"outbound_domain_allowlist"`
+		ApprovalMode            string           `yaml:"approval_mode"`
+		ApprovalTTL             time.Duration    `yaml:"approval_ttl"`
+		OwnerActorID            string           `yaml:"owner_actor_id"`
+		ApproverAPIKeyFile      string           `yaml:"approver_api_key_file"`
+		ApproverAPIKey          string           `yaml:"approver_api_key"`
+		Approvers               []ApproverConfig `yaml:"approvers"`
+		OperatorSocketPath      string           `yaml:"operator_socket_path"`
+		StdioActorID            string           `yaml:"stdio_actor_id"`
+		SMTPAttemptTimeout      time.Duration    `yaml:"smtp_attempt_timeout"`
+		AttemptQuarantineDelay  time.Duration    `yaml:"attempt_quarantine_delay"`
 	} `yaml:"security"`
 	Log struct {
 		Level string `yaml:"level"`
@@ -155,6 +165,9 @@ func Default() Config {
 	cfg.Onboarding.Timeout = 4 * time.Second
 	cfg.Hybrid.PollInterval = 5 * time.Second
 	cfg.Hybrid.Timeout = 10 * time.Second
+	cfg.Security.ApprovalTTL = 24 * time.Hour
+	cfg.Security.SMTPAttemptTimeout = 60 * time.Second
+	cfg.Security.AttemptQuarantineDelay = 120 * time.Second
 	cfg.Log.Level = "info"
 	return cfg
 }
@@ -181,6 +194,9 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("NERVE_ALLOW_UNAUTHENTICATED must be true or false")
 		}
 		cfg.Security.AllowUnauthenticated = v == "true"
+	}
+	if err := applyApprovalEnv(&cfg); err != nil {
+		return cfg, err
 	}
 	if len(legacyOnly) > 0 {
 		log.Printf("config warning: legacy NM_* env vars are deprecated; prefer NERVE_* (using: %s)", strings.Join(legacyOnly, ", "))
@@ -499,6 +515,49 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("NM_LOG_LEVEL"); v != "" {
 		cfg.Log.Level = v
 	}
+}
+
+func applyApprovalEnv(cfg *Config) error {
+	if v := strings.TrimSpace(os.Getenv("NERVE_APPROVAL_MODE")); v != "" {
+		cfg.Security.ApprovalMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_APPROVAL_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("NERVE_APPROVAL_TTL must be a positive duration")
+		}
+		cfg.Security.ApprovalTTL = d
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_APPROVER_KEY_FILE")); v != "" {
+		cfg.Security.ApproverAPIKeyFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_APPROVER_KEY")); v != "" {
+		cfg.Security.ApproverAPIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_OPERATOR_SOCKET")); v != "" {
+		cfg.Security.OperatorSocketPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_STDIO_ACTOR_ID")); v != "" {
+		cfg.Security.StdioActorID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_OWNER_ACTOR_ID")); v != "" {
+		cfg.Security.OwnerActorID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_SMTP_ATTEMPT_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("NERVE_SMTP_ATTEMPT_TIMEOUT must be a positive duration")
+		}
+		cfg.Security.SMTPAttemptTimeout = d
+	}
+	if v := strings.TrimSpace(os.Getenv("NERVE_ATTEMPT_QUARANTINE_DELAY")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("NERVE_ATTEMPT_QUARANTINE_DELAY must be a positive duration")
+		}
+		cfg.Security.AttemptQuarantineDelay = d
+	}
+	return nil
 }
 
 func parseBool(input string, fallback bool) bool {

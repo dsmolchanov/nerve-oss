@@ -1,0 +1,61 @@
+# Mandatory approval-gate PG16 release acceptance tests (PR #2a baseline;
+# PR #2b, #2c, and #2d append their required tests here).
+# Format: <go_import_path> <TestFunctionName>
+
+# Pure canonical envelope & normalization (A04)
+neuralmail/internal/approval TestCanonicalEnvelopeV1GoldenSerialization
+neuralmail/internal/approval TestCanonicalEnvelopeTamperDetection
+neuralmail/internal/approval TestCanonicalEnvelopeNegativeMatrix
+neuralmail/internal/approval TestValidateIdempotencyKeyMatrix
+neuralmail/internal/approval TestValidateSingleAddressAndMessageIDMatrix
+neuralmail/internal/approval TestNormalizeHeadersSubjectAndBodyMatrix
+neuralmail/internal/approval TestRequestDigestRouteAndPolicyDigests
+
+# Foundational auth & config types
+neuralmail/internal/localauth TestLocalBearerIdentity
+neuralmail/internal/localauth TestLocalBearerIdentityActorAndRoles
+neuralmail/internal/config TestApprovalConfigDefaultsYAMLAndEnv
+neuralmail/internal/config TestSelfhostBindRequiresExplicitExposure
+
+# Startup Core 33 verification, role provisioning & migration CLI
+neuralmail/internal/startup TestCompiledSchemaWindow
+neuralmail/internal/startup TestSuccessorStartupRejectsMutationModesBeforeDatabase
+neuralmail/internal/startup TestValidateRuntimeRoleName
+neuralmail/internal/startup TestProtectedOSSSchemaRoleProvisioningAndVerification
+neuralmail/internal/startup TestCore0033DownVisibilityAndDataGuards
+neuralmail/cmd/nerve-migrate TestProtectedAndCoreTargetUpCommands
+neuralmail/cmd/nerve-migrate TestProvisionRuntimeRoleCommand
+
+# Embedded migrations & Core 28/29 backward-compatibility regressions
+neuralmail/internal/store TestEmbeddedMigrationInventory
+neuralmail/internal/store TestLegacyOutboxWorksOnCore28WithoutFenceColumns
+neuralmail/internal/store TestPreFenceOutboxStatementsDropEveryFenceColumn
+
+# A04, A07, A08, A11, A13, A14 store state machine, atomicity, quotas & quarantine
+neuralmail/internal/store TestPendingRejectedCancelledExpiredInvalidatedProduceZeroOutbox
+neuralmail/internal/store TestSQLConstraintsBlockSelfApprovalAndPendingFKLink
+neuralmail/internal/store TestApprovalSameTextAcrossTwoThreadsNeverReusesOutboxID
+neuralmail/internal/store TestApprovalStrictEnqueueAndMessageConflictRollback
+neuralmail/internal/store TestProtectedRowsBlockedFromReplayAndResendMigration
+neuralmail/internal/store TestApprovalCommitFaultInjectionRollsBackAtomically
+neuralmail/internal/store TestApprovalAuditWriteFailureAbortsDecision
+neuralmail/internal/store TestApprovalLostCommitResponseConvergesIdempotently
+neuralmail/internal/store TestApprovalQuotasPerInboxPerActorAndPerMinute
+neuralmail/internal/store TestLegacyClaimExcludesApprovalRowsAndOSSWorkerRequiresGate
+neuralmail/internal/store TestApprovalRestoreQuarantineTxAndWorkerGenerationFence
+
+# A05, A06 dual-connection PG16 concurrency & post-lock clock_timestamp() TTL
+neuralmail/internal/store TestConcurrentCreateApprovalSameKeyProducesSingleRow
+neuralmail/internal/store TestCreateApprovalReplayBeforeAndAfterNewInboundAndDecision
+neuralmail/internal/store TestConcurrentDecisionsMatrix
+neuralmail/internal/store TestApproveWaitingOnLockPastTTLExpiresInsteadOfApproving
+
+# A12 non-owner PG16 FORCE ROW LEVEL SECURITY, pool reuse & immutability
+neuralmail/internal/store TestApprovalCore33MigrationAndRLS
+neuralmail/internal/store TestApprovalRLSPoolReuseCannotLeakScope
+neuralmail/internal/store TestApprovalPayloadUpdateAndTerminalDeleteRefused
+
+# A14 clean install, Core 29->33 upgrade, non-BYPASSRLS Down & Core 29-32 refusal
+neuralmail/internal/store TestApprovalMigrationCleanInstallAnd29To33Upgrade
+neuralmail/internal/store TestApprovalMigration0033DownRefusesDataAndNonOwnerVisibility
+neuralmail/internal/store TestApprovalMigrationVerifyRejectsCore29To32ForProtectedOSS

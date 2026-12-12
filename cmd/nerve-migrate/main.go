@@ -18,17 +18,24 @@ import (
 )
 
 const usageText = `Usage:
-  nerve-migrate up     [--scope core|cloud|all] [--to <version>]
+  nerve-migrate up     [--scope core|cloud|all] [--to <version>] [--protected] [--core-target <version>]
   nerve-migrate down   --scope core --steps 1
   nerve-migrate status [--scope core|cloud|all]
+  nerve-migrate provision-runtime-role [--role <name>] [--password-env <var> | --password-file <path>]
 `
 
 type action string
 
 const (
-	actionUp     action = "up"
-	actionDown   action = "down"
-	actionStatus action = "status"
+	actionUp                   action = "up"
+	actionDown                 action = "down"
+	actionStatus               action = "status"
+	actionProvisionRuntimeRole action = "provision-runtime-role"
+)
+
+const (
+	defaultRuntimeRoleName        = "nerve_runtime"
+	defaultRuntimeRolePasswordEnv = "NERVE_RUNTIME_DB_PASSWORD"
 )
 
 type migrationScope string
@@ -40,10 +47,15 @@ const (
 )
 
 type command struct {
-	action action
-	scope  migrationScope
-	target *int64
-	help   bool
+	action       action
+	scope        migrationScope
+	target       *int64
+	coreTarget   *int64
+	protected    bool
+	roleName     string
+	passwordEnv  string
+	passwordFile string
+	help         bool
 }
 
 type migrationStatus struct {
@@ -56,6 +68,7 @@ type migrationBackend interface {
 	Status(context.Context, migrationScope) (migrationStatus, error)
 	Up(context.Context, migrationScope, *int64) error
 	Down(context.Context, migrationScope) error
+	ProvisionRuntimeRole(context.Context, string, string) error
 	Close() error
 }
 
@@ -88,6 +101,14 @@ func run(ctx context.Context, args []string, stdout io.Writer, openBackend openB
 		return err
 	}
 
+	var rolePassword string
+	if cmd.action == actionProvisionRuntimeRole {
+		rolePassword, err = resolveRuntimeRolePassword(cmd)
+		if err != nil {
+			return err
+		}
+	}
+
 	backend, err := openBackend()
 	if err != nil {
 		if backend != nil {
@@ -101,7 +122,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, openBackend openB
 		return errors.New("open migration backend: returned nil backend")
 	}
 
-	output, commandErr := execute(ctx, cmd, backend)
+	output, commandErr := executeWithPassword(ctx, cmd, backend, rolePassword)
 	closeErr := backend.Close()
 	if commandErr != nil {
 		if closeErr != nil {
@@ -127,23 +148,40 @@ func parseCommand(args []string) (command, error) {
 		return command{help: true}, nil
 	}
 	if len(args) == 0 {
-		return command{}, errors.New("missing command (expected up, down, or status)")
+		return command{}, errors.New("missing command (expected up, down, status, or provision-runtime-role)")
 	}
 
 	cmd := command{action: action(args[0]), scope: scopeAll}
 	if !isAction(args[0]) {
-		return command{}, fmt.Errorf("unknown command %q (expected up, down, or status)", args[0])
+		return command{}, fmt.Errorf("unknown command %q (expected up, down, status, or provision-runtime-role)", args[0])
 	}
 
 	var (
-		scopeValue string
-		targetText string
-		stepsText  string
-		scopeSet   bool
-		targetSet  bool
-		stepsSet   bool
+		scopeValue      string
+		targetText      string
+		coreTargetText  string
+		stepsText       string
+		roleValue       string
+		passwordEnvVal  string
+		passwordFileVal string
+		scopeSet        bool
+		targetSet       bool
+		coreTargetSet   bool
+		protectedSet    bool
+		stepsSet        bool
+		roleSet         bool
+		passwordEnvSet  bool
+		passwordFileSet bool
 	)
 	for i := 1; i < len(args); i++ {
+		if args[i] == "--protected" {
+			if protectedSet {
+				return command{}, errors.New("--protected may be specified only once")
+			}
+			protectedSet = true
+			cmd.protected = true
+			continue
+		}
 		name, value, hasValue, err := splitFlag(args, &i)
 		if err != nil {
 			return command{}, err
@@ -161,12 +199,38 @@ func parseCommand(args []string) (command, error) {
 			}
 			targetSet = true
 			targetText = value
+		case "core-target":
+			if coreTargetSet {
+				return command{}, errors.New("--core-target may be specified only once")
+			}
+			coreTargetSet = true
+			coreTargetText = value
 		case "steps":
 			if stepsSet {
 				return command{}, errors.New("--steps may be specified only once")
 			}
 			stepsSet = true
 			stepsText = value
+		case "role":
+			if roleSet {
+				return command{}, errors.New("--role may be specified only once")
+			}
+			roleSet = true
+			roleValue = value
+		case "password-env":
+			if passwordEnvSet {
+				return command{}, errors.New("--password-env may be specified only once")
+			}
+			passwordEnvSet = true
+			passwordEnvVal = value
+		case "password-file":
+			if passwordFileSet {
+				return command{}, errors.New("--password-file may be specified only once")
+			}
+			passwordFileSet = true
+			passwordFileVal = value
+		case "protected":
+			return command{}, errors.New("--protected does not take a value")
 		default:
 			return command{}, fmt.Errorf("unknown flag --%s", name)
 		}
@@ -188,6 +252,15 @@ func parseCommand(args []string) (command, error) {
 		if stepsSet {
 			return command{}, errors.New("--steps is valid only with down")
 		}
+		if roleSet || passwordEnvSet || passwordFileSet {
+			return command{}, errors.New("--role, --password-env, and --password-file are valid only with provision-runtime-role")
+		}
+		if targetSet && coreTargetSet {
+			return command{}, errors.New("--to and --core-target cannot be combined")
+		}
+		if coreTargetSet && cmd.scope == scopeCloud {
+			return command{}, errors.New("--core-target cannot be used with --scope cloud")
+		}
 		if targetSet {
 			target, err := parseDecimal("migration target", targetText)
 			if err != nil {
@@ -195,16 +268,29 @@ func parseCommand(args []string) (command, error) {
 			}
 			cmd.target = &target
 		}
+		if coreTargetSet {
+			target, err := parseDecimal("core migration target", coreTargetText)
+			if err != nil {
+				return command{}, err
+			}
+			cmd.coreTarget = &target
+		}
 	case actionStatus:
-		if targetSet {
-			return command{}, errors.New("--to is valid only with up")
+		if targetSet || coreTargetSet || protectedSet {
+			return command{}, errors.New("--to, --core-target, and --protected are valid only with up")
 		}
 		if stepsSet {
 			return command{}, errors.New("--steps is valid only with down")
 		}
+		if roleSet || passwordEnvSet || passwordFileSet {
+			return command{}, errors.New("--role, --password-env, and --password-file are valid only with provision-runtime-role")
+		}
 	case actionDown:
-		if targetSet {
-			return command{}, errors.New("--to is valid only with up")
+		if targetSet || coreTargetSet || protectedSet {
+			return command{}, errors.New("--to, --core-target, and --protected are valid only with up")
+		}
+		if roleSet || passwordEnvSet || passwordFileSet {
+			return command{}, errors.New("--role, --password-env, and --password-file are valid only with provision-runtime-role")
 		}
 		if !scopeSet || cmd.scope != scopeCore {
 			return command{}, errors.New("down requires explicit --scope core")
@@ -218,6 +304,27 @@ func parseCommand(args []string) (command, error) {
 		}
 		if steps != 1 {
 			return command{}, errors.New("down supports exactly one step (--steps 1)")
+		}
+	case actionProvisionRuntimeRole:
+		if scopeSet || targetSet || coreTargetSet || protectedSet || stepsSet {
+			return command{}, errors.New("provision-runtime-role only accepts --role, --password-env, and --password-file")
+		}
+		if passwordEnvSet && passwordFileSet {
+			return command{}, errors.New("--password-env and --password-file cannot be combined")
+		}
+		if !roleSet {
+			roleValue = defaultRuntimeRoleName
+		}
+		if err := startup.ValidateRuntimeRoleName(roleValue); err != nil {
+			return command{}, err
+		}
+		cmd.roleName = roleValue
+		if passwordFileSet {
+			cmd.passwordFile = passwordFileVal
+		} else if passwordEnvSet {
+			cmd.passwordEnv = passwordEnvVal
+		} else {
+			cmd.passwordEnv = defaultRuntimeRolePasswordEnv
 		}
 	}
 
@@ -275,7 +382,7 @@ func parseDecimal(label, value string) (int64, error) {
 
 func isAction(value string) bool {
 	switch action(value) {
-	case actionUp, actionDown, actionStatus:
+	case actionUp, actionDown, actionStatus, actionProvisionRuntimeRole:
 		return true
 	default:
 		return false
@@ -286,7 +393,38 @@ func isHelp(value string) bool {
 	return value == "--help" || value == "-h"
 }
 
+func resolveRuntimeRolePassword(cmd command) (string, error) {
+	if cmd.passwordFile != "" {
+		raw, err := os.ReadFile(cmd.passwordFile)
+		if err != nil {
+			return "", fmt.Errorf("read runtime role password file: %w", err)
+		}
+		pw := strings.TrimRight(string(raw), "\r\n")
+		if pw == "" {
+			return "", errors.New("runtime role password file is empty")
+		}
+		return pw, nil
+	}
+	pw := os.Getenv(cmd.passwordEnv)
+	if pw == "" {
+		return "", fmt.Errorf("runtime role password environment variable %s is empty", cmd.passwordEnv)
+	}
+	return pw, nil
+}
+
 func execute(ctx context.Context, cmd command, backend migrationBackend) (string, error) {
+	var pw string
+	if cmd.action == actionProvisionRuntimeRole {
+		var err error
+		pw, err = resolveRuntimeRolePassword(cmd)
+		if err != nil {
+			return "", err
+		}
+	}
+	return executeWithPassword(ctx, cmd, backend, pw)
+}
+
+func executeWithPassword(ctx context.Context, cmd command, backend migrationBackend, rolePassword string) (string, error) {
 	if err := validateCompiledCommand(cmd); err != nil {
 		return "", err
 	}
@@ -302,36 +440,31 @@ func execute(ctx context.Context, cmd command, backend migrationBackend) (string
 		if err != nil {
 			return "", err
 		}
-		for _, scoped := range initial {
-			target := cmd.target
-			if target == nil {
-				bounded := defaultTarget(scoped.scope)
-				target = &bounded
-			}
-			if *target > defaultTarget(scoped.scope) {
+		targets := make([]int64, len(initial))
+		for i, scoped := range initial {
+			maxTarget := maxTargetForCommand(cmd, scoped.scope)
+			target := targetForCommand(cmd, scoped.scope, maxTarget)
+			if target > maxTarget {
 				return "", fmt.Errorf(
 					"%s migration target %d exceeds compiled runtime maximum %d",
 					scoped.scope,
-					*target,
-					defaultTarget(scoped.scope),
+					target,
+					maxTarget,
 				)
 			}
-			if err := validateTarget(scoped.scope, scoped.status, *target); err != nil {
+			if err := validateTarget(scoped.scope, scoped.status, target); err != nil {
 				return "", err
 			}
+			targets[i] = target
 		}
 
-		for _, scoped := range initial {
-			target := cmd.target
-			if target == nil {
-				bounded := defaultTarget(scoped.scope)
-				target = &bounded
-			}
-			if scoped.status.Current == *target {
+		for i, scoped := range initial {
+			target := targets[i]
+			if scoped.status.Current == target {
 				continue
 			}
-			if err := backend.Up(ctx, scoped.scope, target); err != nil {
-				return "", fmt.Errorf("migrate %s to %d: %w", scoped.scope, *target, err)
+			if err := backend.Up(ctx, scoped.scope, &target); err != nil {
+				return "", fmt.Errorf("migrate %s to %d: %w", scoped.scope, target, err)
 			}
 		}
 
@@ -356,9 +489,31 @@ func execute(ctx context.Context, cmd command, backend migrationBackend) (string
 			return "", err
 		}
 		return formatStatuses(statuses), nil
+	case actionProvisionRuntimeRole:
+		if err := backend.ProvisionRuntimeRole(ctx, cmd.roleName, rolePassword); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("role=%s status=provisioned\n", cmd.roleName), nil
 	default:
 		return "", fmt.Errorf("unsupported command %q", cmd.action)
 	}
+}
+
+func maxTargetForCommand(cmd command, scope migrationScope) int64 {
+	if scope == scopeCore && startup.CompiledSchemaWindow == "" && (cmd.protected || cmd.coreTarget != nil) {
+		return startup.ProtectedOSSCoreVersion
+	}
+	return defaultTarget(scope)
+}
+
+func targetForCommand(cmd command, scope migrationScope, maxTarget int64) int64 {
+	if scope == scopeCore && cmd.coreTarget != nil {
+		return *cmd.coreTarget
+	}
+	if cmd.target != nil {
+		return *cmd.target
+	}
+	return maxTarget
 }
 
 func defaultTarget(scope migrationScope) int64 {
@@ -520,6 +675,10 @@ func (b *storeBackend) Down(ctx context.Context, scope migrationScope) error {
 	return store.MigrateDownCore(ctx, b.store.DB())
 }
 
+func (b *storeBackend) ProvisionRuntimeRole(ctx context.Context, roleName, password string) error {
+	return startup.ProvisionRuntimeRole(ctx, b.store.DB(), roleName, password)
+}
+
 func (b *storeBackend) Close() error {
 	return b.store.Close()
 }
@@ -534,6 +693,12 @@ func validateCompiledCommand(cmd command) error {
 	}
 	if cmd.action == actionDown {
 		return errors.New("successor Core down is forbidden")
+	}
+	if cmd.action == actionProvisionRuntimeRole {
+		return errors.New("successor provision-runtime-role is forbidden")
+	}
+	if cmd.protected || cmd.coreTarget != nil {
+		return errors.New("successor migrator uses compiled schema window")
 	}
 	if cmd.scope != scopeCore {
 		return errors.New("successor migrator requires explicit --scope core")
