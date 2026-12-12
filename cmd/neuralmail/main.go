@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"neuralmail/internal/config"
 	"neuralmail/internal/mcp"
 	"neuralmail/internal/startup"
@@ -56,7 +58,7 @@ func main() {
 	case "migrate-all":
 		runMigrations(cfg, migrateAllToRuntimeWindow)
 	case "seed":
-		if err := seed(cfg, "/tmp/nerve-seed.done"); err != nil {
+		if err := seed(cfg, seedMarkerPath(cfg, os.Getenv("NERVE_SEED_MARKER"))); err != nil {
 			log.Fatalf("seed failed: %v", err)
 		}
 	case "doctor":
@@ -123,6 +125,17 @@ func runMigrations(cfg config.Config, migrate func(context.Context, *sql.DB) err
 		log.Fatalf("migration failed: %v", err)
 	}
 	fmt.Println("migrations complete")
+}
+
+func seedMarkerPath(cfg config.Config, envOverride string) string {
+	trimmed := strings.TrimSpace(envOverride)
+	if trimmed != "" && !strings.ContainsRune(trimmed, 0) {
+		return trimmed
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.SMTP.Host), "stalwart") {
+		return "/tmp/nerve-seed-full.done"
+	}
+	return "/tmp/nerve-seed.done"
 }
 
 func seed(cfg config.Config, seedFlag string) error {
@@ -313,15 +326,17 @@ func sendSMTP(cfg config.Config, subject, body string) error {
 		from = "dev@local.nerve.email"
 	}
 	to := "dev@local.nerve.email"
+	helo := smtpHeloDomain(from)
+	messageID := fmt.Sprintf("<%s@%s>", uuid.NewString(), helo)
 	msg := strings.Join([]string{
 		"From: " + from,
 		"To: " + to,
 		"Subject: " + subject,
+		"Date: " + time.Now().UTC().Format(time.RFC1123Z),
+		"Message-ID: " + messageID,
 		"",
 		body,
 	}, "\r\n")
-
-	helo := smtpHeloDomain(from)
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("smtp send: %w", err)

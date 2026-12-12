@@ -5,8 +5,14 @@ ports to loopback and captures outbound mail instead of delivering to the Intern
 
 ## Compose quickstart
 
-Requires Docker with Compose v2, `make`, and `openssl`. Go is unnecessary for the
-container CLI. From the repository root:
+For a one-command local demo with Stalwart, seeded support threads, and a
+separate mailbox-scoped agent key in `.nerve-demo/agent.key`, run `make demo`
+(requires Docker with Compose v2, `make`, and Python 3; set `NERVE_DEMO_IMAGE`
+to use a prebuilt runtime image without building locally).
+
+To configure the Compose stack manually (requires Docker with Compose v2,
+`make`, and `openssl`; Go is unnecessary for the container CLI), run from the
+repository root:
 
 ```sh
 umask 077
@@ -45,10 +51,13 @@ The local SMTP ingestion listener has TLS disabled; submission/IMAPS use the
 server's development certificate. Do not expose this test configuration publicly.
 Replies go to Mailpit, so testing cannot send them to external recipients.
 
-`seed` and `seed-full` share `/tmp/nerve-seed.done` inside the runtime container.
-If you seeded Mailpit before enabling full, remove that marker before `seed-full`:
-`docker compose exec cortex rm -f /tmp/nerve-seed.done`. Removing it permits another
-five messages. Recreating the container also removes the marker.
+`seed` writes `/tmp/nerve-seed.done` inside the runtime container and `seed-full`
+(which sets `NERVE_SMTP_HOST=stalwart`) writes `/tmp/nerve-seed-full.done`, so
+seeding Mailpit does not block `seed-full`. Set `NERVE_SEED_MARKER` to override
+the marker path. Removing a marker permits another five messages; recreating the
+container also removes `/tmp` markers. (`make demo` checks for existing threads
+via MCP before seeding, so repeat runs do not duplicate threads after a
+container recreate.)
 
 A public mail server needs a separately maintained Stalwart deployment with a
 supported release and production configuration: domain/MX pointing to its public

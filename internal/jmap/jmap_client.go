@@ -411,7 +411,7 @@ func (c *JMAPClient) emailGetBatch(ctx context.Context, ids []string) ([]Email, 
 		"fetchTextBodyValues": true,
 		"fetchHTMLBodyValues": true,
 		"properties": []string{
-			"id", "threadId", "subject", "from", "to", "cc", "receivedAt", "bodyValues", "textBody", "htmlBody", "messageId",
+			"id", "threadId", "subject", "from", "to", "cc", "receivedAt", "bodyValues", "textBody", "htmlBody", "messageId", "inReplyTo", "references",
 		},
 	}
 	resp, err := c.call(ctx, "Email/get", args)
@@ -461,7 +461,9 @@ func (c *JMAPClient) emailGetBatch(ctx context.Context, ids []string) ([]Email, 
 			To:          parseParticipants(emailMap["to"]),
 			CC:          parseParticipants(emailMap["cc"]),
 			ReceivedAt:  received,
-			InternetMsg: firstString(emailMap["messageId"]),
+			InternetMsg: formatJMAPMessageID(firstString(emailMap["messageId"])),
+			InReplyTo:   strings.Join(parseJMAPMessageIDs(emailMap["inReplyTo"]), " "),
+			References:  parseJMAPMessageIDs(emailMap["references"]),
 		}
 	}
 	if rawNotFound, present := resp["notFound"]; present && rawNotFound != nil {
@@ -662,6 +664,56 @@ func strictQueryAddedIDs(raw any) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// RFC 5322 limits an unfolded header line to 998 characters. "In-Reply-To: "
+// is the longer threading header name, leaving 985 bytes for the angle-addr.
+const maxRFC5322MessageIDBytes = 998 - len("In-Reply-To: ")
+
+// formatJMAPMessageID restores the RFC 5322 angle brackets that JMAP
+// (RFC 8621 section 4.1.2) strips from messageId, inReplyTo, and references
+// properties. Already-bracketed values are kept without double-wrapping;
+// empty, whitespace/control-bearing, nested-bracket, or overlong values return
+// empty so malformed sender input never reaches outbound threading headers.
+func formatJMAPMessageID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	inner := raw
+	if strings.HasPrefix(inner, "<") && strings.HasSuffix(inner, ">") {
+		inner = inner[1 : len(inner)-1]
+	}
+	if inner == "" || len(inner)+2 > maxRFC5322MessageIDBytes {
+		return ""
+	}
+	for index := 0; index < len(inner); index++ {
+		ch := inner[index]
+		if ch < 0x21 || ch > 0x7e || ch == '<' || ch == '>' {
+			return ""
+		}
+	}
+	return "<" + inner + ">"
+}
+
+func parseJMAPMessageIDs(raw any) []string {
+	values, ok := raw.([]any)
+	if !ok || len(values) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(values))
+	for _, item := range values {
+		rawID, ok := item.(string)
+		if !ok {
+			continue
+		}
+		if formatted := formatJMAPMessageID(rawID); formatted != "" {
+			ids = append(ids, formatted)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
 }
 
 func firstString(raw any) string {
