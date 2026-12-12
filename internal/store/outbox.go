@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -34,17 +35,21 @@ const (
 var ErrDomainNotVerified = errors.New("domain not verified")
 
 var (
-	ErrOutboxIdempotencyConflict = errors.New("outbox idempotency conflict")
-	ErrOutboxNotFailed           = errors.New("outbox message is not failed")
-	ErrAttachmentCountExceeded   = errors.New("attachment count exceeded")
-	ErrAttachmentTooLarge        = errors.New("attachment too large")
-	ErrAttachmentEmpty           = errors.New("attachment empty")
-	ErrAttachmentTotalTooLarge   = errors.New("attachment total too large")
-	ErrAttachmentInvalidFilename = errors.New("attachment invalid filename")
-	ErrAttachmentTypeNotAllowed  = errors.New("attachment type not allowed")
-	ErrAttachmentsReleased       = errors.New("outbox attachments released")
-	ErrOutboxClaimLost           = errors.New("outbox claim lost")
-	ErrOutboxPolicyRevoked       = errors.New("outbox policy revoked")
+	ErrOutboxIdempotencyConflict         = errors.New("outbox idempotency conflict")
+	ErrOutboxNotFailed                   = errors.New("outbox message is not failed")
+	ErrAttachmentCountExceeded           = errors.New("attachment count exceeded")
+	ErrAttachmentTooLarge                = errors.New("attachment too large")
+	ErrAttachmentEmpty                   = errors.New("attachment empty")
+	ErrAttachmentTotalTooLarge           = errors.New("attachment total too large")
+	ErrAttachmentInvalidFilename         = errors.New("attachment invalid filename")
+	ErrAttachmentTypeNotAllowed          = errors.New("attachment type not allowed")
+	ErrAttachmentsReleased               = errors.New("outbox attachments released")
+	ErrOutboxClaimLost                   = errors.New("outbox claim lost")
+	ErrOutboxPolicyRevoked               = errors.New("outbox policy revoked")
+	ErrApprovalDispatchConflict          = errors.New("approval dispatch conflict")
+	ErrProtectedOutboxOperationForbidden = errors.New("protected approval outbox operation forbidden")
+	ErrRecipientSuppressed               = errors.New("recipient suppressed")
+	ErrRecipientMeterIncompatible        = errors.New("recipient meter enrollment incompatible with protected approval dispatch")
 )
 
 var allowedOutboundAttachmentContentTypes = map[string]struct{}{
@@ -71,6 +76,7 @@ type OutboxMessage struct {
 	ID                string
 	OrgID             string
 	InboxID           string
+	ApprovalID        sql.NullString
 	Provider          string
 	ProviderMessageID sql.NullString
 	IdempotencyKey    string
@@ -412,6 +418,104 @@ func (s *Store) enqueueOutboxMessage(ctx context.Context, msg OutboxMessage, aft
 	return outID, nil
 }
 
+// EnqueueApprovedOutboxMessage strictly inserts one approval-backed SMTP
+// plain-text outbox row inside the caller's transaction. Unlike legacy
+// EnqueueOutboxMessage, it never falls back to content_hash deduplication,
+// never enqueues a failed/suppressed placeholder row, rejects recipient-meter
+// enrollment, and maps PostgreSQL 23505 collisions to
+// ErrApprovalDispatchConflict so the enclosing approval transaction rolls back.
+func (s *Store) EnqueueApprovedOutboxMessage(ctx context.Context, msg OutboxMessage) (string, error) {
+	if err := s.requireNoOutboundFenceDrift(); err != nil {
+		return "", err
+	}
+	if err := s.requireTx(); err != nil {
+		return "", err
+	}
+	if _, err := parseCanonicalUUID(msg.ID); err != nil {
+		return "", fmt.Errorf("approved outbox id: %w", err)
+	}
+	if _, err := parseCanonicalUUID(msg.OrgID); err != nil {
+		return "", fmt.Errorf("approved outbox org_id: %w", err)
+	}
+	if _, err := parseCanonicalUUID(msg.InboxID); err != nil {
+		return "", fmt.Errorf("approved outbox inbox_id: %w", err)
+	}
+	if !msg.ApprovalID.Valid {
+		return "", errors.New("approved outbox requires approval_id")
+	}
+	if _, err := parseCanonicalUUID(msg.ApprovalID.String); err != nil {
+		return "", fmt.Errorf("approved outbox approval_id: %w", err)
+	}
+	if msg.IdempotencyKey != "approval:"+msg.ID {
+		return "", errors.New("approved outbox idempotency_key must equal approval:<dispatch_id>")
+	}
+	if msg.Provider != "smtp" {
+		return "", fmt.Errorf("approved outbox requires smtp provider, got %q", msg.Provider)
+	}
+	if msg.HTMLBody != "" {
+		return "", errors.New("approved outbox forbids html_body")
+	}
+	if len(msg.Attachments) != 0 {
+		return "", errors.New("approved outbox forbids attachments")
+	}
+	if msg.To == "" || msg.From == "" || msg.Subject == "" {
+		return "", errors.New("approved outbox requires to, from, and subject")
+	}
+	if msg.AutonomousLimits != nil || msg.AutonomousPolicyEpoch != 0 ||
+		msg.ProviderStartedAt.Valid || msg.ProviderOperationID.Valid || msg.ProviderResolvedAt.Valid {
+		return "", errors.New("approved outbox cannot set autonomous policy fence fields")
+	}
+
+	enrolled, err := s.RecipientMeterEnrolled(ctx, msg.OrgID)
+	if err != nil {
+		return "", fmt.Errorf("check recipient meter enrollment: %w", err)
+	}
+	if enrolled {
+		return "", ErrRecipientMeterIncompatible
+	}
+	if err := s.checkSendableDomain(ctx, msg.OrgID, msg.From); err != nil {
+		return "", err
+	}
+	suppressed, reason, err := s.IsSuppressed(ctx, msg.OrgID, msg.To)
+	if err != nil {
+		return "", fmt.Errorf("check suppression: %w", err)
+	}
+	if suppressed {
+		return "", fmt.Errorf("%w: %s", ErrRecipientSuppressed, reason)
+	}
+
+	hash := contentHash(msg.To, msg.Subject, msg.TextBody, "", nil)
+	var insertedID string
+	err = s.q.QueryRowContext(ctx, `
+		INSERT INTO outbox_messages (
+			id, org_id, inbox_id, provider, idempotency_key,
+			"to", "from", subject, text_body, html_body,
+			content_hash, in_reply_to_message_id, "references",
+			status, next_attempt_at, approval_id
+		)
+		VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, NULL,
+			$10, nullif($11, ''), nullif($12, ''),
+			'queued', clock_timestamp(), $13
+		)
+		RETURNING id::text
+	`, msg.ID, msg.OrgID, msg.InboxID, msg.Provider, msg.IdempotencyKey,
+		msg.To, msg.From, msg.Subject, msg.TextBody, hash,
+		msg.InReplyToMessageID, msg.References, msg.ApprovalID.String).Scan(&insertedID)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return "", fmt.Errorf("%w: %s", ErrApprovalDispatchConflict, pgErr.ConstraintName)
+		}
+		return "", s.noteOutboxSchemaError(err)
+	}
+	if insertedID != msg.ID {
+		return "", fmt.Errorf("%w: inserted id %q differs from expected %q", ErrApprovalDispatchConflict, insertedID, msg.ID)
+	}
+	return insertedID, nil
+}
+
 func (s *Store) resolveOrInsertOutboxParent(
 	ctx context.Context,
 	id string,
@@ -562,8 +666,12 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, workerID str
 	// one process after a stale reclaim—from passing each other's outcome CAS.
 	claimLeaseID := workerID + ":" + uuid.NewString()
 
+	hasApproval, err := s.resolveApprovalSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
 	fence := s.resolveOutboundFence(ctx)
-	rows, err := s.q.QueryContext(ctx, adaptOutboxSQL(fence, `
+	rows, err := s.q.QueryContext(ctx, withApprovalClaimExclusion(hasApproval, adaptOutboxSQL(fence, `
 		WITH picked AS (
 			SELECT outbox.id
 			FROM outbox_messages outbox
@@ -621,7 +729,7 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, workerID str
 		          o.status, o.attempt_count, o.next_attempt_at, o.last_attempt_at, o.last_error, o.locked_at, o.locked_by,
 		          coalesce(o.in_reply_to_message_id, ''), coalesce(o."references", ''),
 		          coalesce(o.autonomous_policy_epoch, 0), o.provider_started_at, o.provider_operation_id, o.provider_resolved_at
-	`), now, limit, claimLeaseID, staleCutoff)
+	`)), now, limit, claimLeaseID, staleCutoff)
 	if err != nil {
 		return nil, s.noteOutboxSchemaError(err)
 	}
@@ -670,6 +778,14 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, workerID str
 		var preFence bool
 		if err := s.q.QueryRowContext(ctx,
 			`SELECT to_regclass('public.org_outbound_policy_state') IS NULL`).Scan(&preFence); err == nil && !preFence {
+			s.markOutboundFenceDrift()
+			return nil, ErrOutboundFenceDrift
+		}
+	}
+	if s.approvalSchema != nil && !hasApproval && len(out) == 0 {
+		var preApproval bool
+		if err := s.q.QueryRowContext(ctx,
+			`SELECT to_regclass('public.outbound_approvals') IS NULL`).Scan(&preApproval); err == nil && !preApproval {
 			s.markOutboundFenceDrift()
 			return nil, ErrOutboundFenceDrift
 		}
@@ -968,6 +1084,10 @@ func (s *Store) MarkClaimedOutboxMessageSent(ctx context.Context, id, workerID, 
 // MigrateOutboxProviderToResend switches unsent outbox messages from smtp to resend
 // and resets them for immediate retry. Called at startup when Resend is the configured provider.
 func (s *Store) MigrateOutboxProviderToResend(ctx context.Context) (int64, error) {
+	hasApproval, err := s.resolveApprovalSchema(ctx)
+	if err != nil {
+		return 0, err
+	}
 	query := `
 		UPDATE outbox_messages
 		SET provider = 'resend',
@@ -985,6 +1105,11 @@ func (s *Store) MigrateOutboxProviderToResend(ctx context.Context) (int64, error
 		// An unresolved SMTP attempt may already have been accepted. Changing
 		// providers would turn recovery into a second logical delivery.
 		query += ` AND NOT (provider_started_at IS NOT NULL AND provider_resolved_at IS NULL)`
+	}
+	if hasApproval {
+		query += ` AND approval_id IS NULL`
+	} else {
+		query += ` AND (SELECT to_regclass('public.outbound_approvals') IS NULL)`
 	}
 	result, err := s.q.ExecContext(ctx, query)
 	if err != nil {
@@ -1938,25 +2063,52 @@ func (s *Store) ReplayOutboxMessage(ctx context.Context, orgID, id string) (bool
 				return ErrRecipientReplayRequiresNewMessage
 			}
 		}
+		var hasApproval bool
+		if err := scoped.q.QueryRowContext(ctx,
+			`SELECT to_regclass('public.outbound_approvals') IS NOT NULL`).Scan(&hasApproval); err != nil {
+			return err
+		}
 		var status string
 		var releasedDigests string
-		if err := scoped.q.QueryRowContext(ctx, `
-			SELECT outbox.status,
-			       COALESCE((
-			         SELECT string_agg(DISTINCT attachment.sha256, ',' ORDER BY attachment.sha256)
-			         FROM outbox_attachments attachment
-			         WHERE attachment.org_id = outbox.org_id
-			           AND attachment.outbox_message_id = outbox.id
-			           AND attachment.blob_sha256 IS NULL
-			       ), '')
-			FROM outbox_messages outbox
-			WHERE outbox.org_id = $1 AND outbox.id = $2
-			FOR UPDATE
-		`, orgID, id).Scan(&status, &releasedDigests); err != nil {
+		var approvalID sql.NullString
+		if hasApproval {
+			err = scoped.q.QueryRowContext(ctx, `
+				SELECT outbox.status,
+				       COALESCE((
+				         SELECT string_agg(DISTINCT attachment.sha256, ',' ORDER BY attachment.sha256)
+				         FROM outbox_attachments attachment
+				         WHERE attachment.org_id = outbox.org_id
+				           AND attachment.outbox_message_id = outbox.id
+				           AND attachment.blob_sha256 IS NULL
+				       ), ''),
+				       outbox.approval_id::text
+				FROM outbox_messages outbox
+				WHERE outbox.org_id = $1 AND outbox.id = $2
+				FOR UPDATE
+			`, orgID, id).Scan(&status, &releasedDigests, &approvalID)
+		} else {
+			err = scoped.q.QueryRowContext(ctx, `
+				SELECT outbox.status,
+				       COALESCE((
+				         SELECT string_agg(DISTINCT attachment.sha256, ',' ORDER BY attachment.sha256)
+				         FROM outbox_attachments attachment
+				         WHERE attachment.org_id = outbox.org_id
+				           AND attachment.outbox_message_id = outbox.id
+				           AND attachment.blob_sha256 IS NULL
+				       ), '')
+				FROM outbox_messages outbox
+				WHERE outbox.org_id = $1 AND outbox.id = $2
+				FOR UPDATE
+			`, orgID, id).Scan(&status, &releasedDigests)
+		}
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			return err
+		}
+		if approvalID.Valid {
+			return ErrProtectedOutboxOperationForbidden
 		}
 		if status != "failed" {
 			return nil

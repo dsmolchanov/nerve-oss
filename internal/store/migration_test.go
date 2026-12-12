@@ -1098,6 +1098,9 @@ func withTempDatabase(t *testing.T, run func(ctx context.Context, db *sql.DB)) {
 	pingCtx, pingCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer pingCancel()
 	if err := adminDB.PingContext(pingCtx); err != nil {
+		if os.Getenv("NERVE_REQUIRE_PG_TESTS") == "1" || os.Getenv("NM_REQUIRE_DB") == "1" {
+			t.Fatalf("postgres required for migration tests (%s): %v", adminDSN, err)
+		}
 		t.Skipf("postgres unavailable for migration tests (%s): %v", adminDSN, err)
 	}
 

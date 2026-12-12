@@ -252,3 +252,24 @@ makes a review loop unable to terminate.
   unbounded invocation substitutes for complete qualification. Enforced by
   `scripts/ci/test_sync_cloud_owned_fixtures.py` (actual shell, failure and
   deadline mutations) and `scripts/ci/test_sync_cloud_utility_collector.py`.
+
+- Do all approval tables enforce `FORCE ROW LEVEL SECURITY` with
+  `app.cloud_mode='false'`, `app.current_org_id`, and `app.approval_inbox_id`,
+  reject `PUBLIC`/`anon` grants, require `rolsuper`/`rolbypassrls` +
+  `SET LOCAL row_security = off` + `ACCESS EXCLUSIVE` locks + emptiness checks
+  on `0033` rollback, and verify a non-owner `NOBYPASSRLS` runtime role at
+  protected OSS startup? Enforced by `TestApprovalCore33MigrationAndRLS`
+  (`A12`), `TestApprovalRLSPoolReuseCannotLeakScope` (`A12`),
+  `TestApprovalMigrationCleanInstallAnd29To33Upgrade` (`A14`),
+  `TestApprovalMigration0033DownRefusesDataAndNonOwnerVisibility` (`A14`), and
+  `TestApprovalMigrationVerifyRejectsCore29To32ForProtectedOSS` (`A14`).
+
+- Does protected approval enqueue/message insertion forbid `content_hash`
+  cross-thread reuse and `ON CONFLICT DO UPDATE` thread reassignment, exclude
+  `approval_id IS NOT NULL` rows from legacy `ClaimOutboxMessages` on Core 33,
+  and reject `ReplayOutboxMessage`/`MigrateOutboxProviderToResend` on rows with
+  `approval_id IS NOT NULL`? Enforced by
+  `TestApprovalSameTextAcrossTwoThreadsNeverReusesOutboxID` (`A07`),
+  `TestApprovalStrictEnqueueAndMessageConflictRollback` (`A07`),
+  `TestProtectedRowsBlockedFromReplayAndResendMigration` (`A07`), and
+  `TestLegacyClaimExcludesApprovalRowsAndOSSWorkerRequiresGate` (`A11`/`A14`).

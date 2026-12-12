@@ -190,3 +190,104 @@ func TestHostedBillingDashboardEnvUsesCanonicalPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestApprovalConfigDefaultsYAMLAndEnv(t *testing.T) {
+	def := Default()
+	if def.Security.ApprovalMode != "" {
+		t.Fatalf("default approval_mode=%q, want empty before #2c cutover", def.Security.ApprovalMode)
+	}
+	if def.Security.ApprovalTTL != 24*time.Hour {
+		t.Fatalf("default approval_ttl=%s, want 24h", def.Security.ApprovalTTL)
+	}
+	if def.Security.SMTPAttemptTimeout != 60*time.Second {
+		t.Fatalf("default smtp_attempt_timeout=%s, want 60s", def.Security.SMTPAttemptTimeout)
+	}
+	if def.Security.AttemptQuarantineDelay != 120*time.Second {
+		t.Fatalf("default attempt_quarantine_delay=%s, want 120s", def.Security.AttemptQuarantineDelay)
+	}
+
+	tmpPath := t.TempDir() + "/config.yaml"
+	yamlBody := `security:
+  approval_mode: required
+  approval_ttl: 12h
+  owner_actor_id: 11111111-1111-4111-8111-111111111111
+  approver_api_key_file: /run/secrets/approver.key
+  operator_socket_path: /run/nerve/operator.sock
+  stdio_actor_id: 22222222-2222-4222-8222-222222222222
+  smtp_attempt_timeout: 45s
+  attempt_quarantine_delay: 90s
+  local_api_keys:
+    - token: agent-tok
+      actor_id: 33333333-3333-4333-8333-333333333333
+      role: agent
+      inbox_ids:
+        - inbox-1
+  approvers:
+    - actor_id: 44444444-4444-4444-8444-444444444444
+      key_file: /run/secrets/op1.key
+      secret_env: OP1_KEY
+      inbox_ids:
+        - inbox-1
+      can_reconcile: true
+`
+	if err := os.WriteFile(tmpPath, []byte(yamlBody), 0600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfg, err := Load(tmpPath)
+	if err != nil {
+		t.Fatalf("Load yaml: %v", err)
+	}
+	if cfg.Security.ApprovalMode != "required" ||
+		cfg.Security.ApprovalTTL != 12*time.Hour ||
+		cfg.Security.OwnerActorID != "11111111-1111-4111-8111-111111111111" ||
+		cfg.Security.ApproverAPIKeyFile != "/run/secrets/approver.key" ||
+		cfg.Security.OperatorSocketPath != "/run/nerve/operator.sock" ||
+		cfg.Security.StdioActorID != "22222222-2222-4222-8222-222222222222" ||
+		cfg.Security.SMTPAttemptTimeout != 45*time.Second ||
+		cfg.Security.AttemptQuarantineDelay != 90*time.Second {
+		t.Fatalf("unexpected yaml security config: %+v", cfg.Security)
+	}
+	if len(cfg.Security.LocalAPIKeys) != 1 || cfg.Security.LocalAPIKeys[0].ActorID != "33333333-3333-4333-8333-333333333333" || cfg.Security.LocalAPIKeys[0].Role != "agent" {
+		t.Fatalf("unexpected local_api_keys: %+v", cfg.Security.LocalAPIKeys)
+	}
+	if len(cfg.Security.Approvers) != 1 || !cfg.Security.Approvers[0].CanReconcile || cfg.Security.Approvers[0].ActorID != "44444444-4444-4444-8444-444444444444" {
+		t.Fatalf("unexpected approvers: %+v", cfg.Security.Approvers)
+	}
+
+	t.Setenv("NERVE_APPROVAL_MODE", "required")
+	t.Setenv("NERVE_APPROVAL_TTL", "6h")
+	t.Setenv("NERVE_APPROVER_KEY_FILE", "/etc/nerve/op.key")
+	t.Setenv("NERVE_APPROVER_KEY", "secret-val")
+	t.Setenv("NERVE_OPERATOR_SOCKET", "/tmp/op.sock")
+	t.Setenv("NERVE_STDIO_ACTOR_ID", "55555555-5555-4555-8555-555555555555")
+	t.Setenv("NERVE_OWNER_ACTOR_ID", "66666666-6666-4666-8666-666666666666")
+	t.Setenv("NERVE_SMTP_ATTEMPT_TIMEOUT", "30s")
+	t.Setenv("NERVE_ATTEMPT_QUARANTINE_DELAY", "75s")
+	envCfg, err := Load(tmpPath)
+	if err != nil {
+		t.Fatalf("Load env overrides: %v", err)
+	}
+	if envCfg.Security.ApprovalTTL != 6*time.Hour ||
+		envCfg.Security.ApproverAPIKeyFile != "/etc/nerve/op.key" ||
+		envCfg.Security.ApproverAPIKey != "secret-val" ||
+		envCfg.Security.OperatorSocketPath != "/tmp/op.sock" ||
+		envCfg.Security.StdioActorID != "55555555-5555-4555-8555-555555555555" ||
+		envCfg.Security.OwnerActorID != "66666666-6666-4666-8666-666666666666" ||
+		envCfg.Security.SMTPAttemptTimeout != 30*time.Second ||
+		envCfg.Security.AttemptQuarantineDelay != 75*time.Second {
+		t.Fatalf("unexpected env overrides: %+v", envCfg.Security)
+	}
+
+	for _, envVar := range []string{"NERVE_APPROVAL_TTL", "NERVE_SMTP_ATTEMPT_TIMEOUT", "NERVE_ATTEMPT_QUARANTINE_DELAY"} {
+		t.Run("invalid_"+envVar, func(t *testing.T) {
+			t.Setenv(envVar, "not-a-duration")
+			if _, err := Load(""); err == nil {
+				t.Fatalf("expected error for invalid %s", envVar)
+			}
+			t.Setenv(envVar, "-5s")
+			if _, err := Load(""); err == nil {
+				t.Fatalf("expected error for non-positive %s", envVar)
+			}
+		})
+	}
+}

@@ -5,9 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"neuralmail/internal/startup"
 )
 
 func TestParseCommandValid(t *testing.T) {
@@ -430,13 +435,15 @@ type statusResult struct {
 }
 
 type fakeBackend struct {
-	statuses    map[migrationScope][]statusResult
-	statusIndex map[migrationScope]int
-	upErrors    map[migrationScope]error
-	downErrors  map[migrationScope]error
-	closeError  error
-	closeCalls  int
-	calls       []string
+	statuses       map[migrationScope][]statusResult
+	statusIndex    map[migrationScope]int
+	upErrors       map[migrationScope]error
+	downErrors     map[migrationScope]error
+	provisionError error
+	provisioned    [][2]string
+	closeError     error
+	closeCalls     int
+	calls          []string
 }
 
 func (b *fakeBackend) Status(_ context.Context, scope migrationScope) (migrationStatus, error) {
@@ -465,6 +472,12 @@ func (b *fakeBackend) Up(_ context.Context, scope migrationScope, target *int64)
 func (b *fakeBackend) Down(_ context.Context, scope migrationScope) error {
 	b.calls = append(b.calls, "down:"+string(scope))
 	return b.downErrors[scope]
+}
+
+func (b *fakeBackend) ProvisionRuntimeRole(_ context.Context, roleName, password string) error {
+	b.calls = append(b.calls, "provision:"+roleName)
+	b.provisioned = append(b.provisioned, [2]string{roleName, password})
+	return b.provisionError
 }
 
 func (b *fakeBackend) Close() error {
@@ -502,4 +515,171 @@ func pointerText(value *int64) string {
 
 func strconvFormatInt(value int64) string {
 	return fmt.Sprintf("%d", value)
+}
+
+func TestProtectedAndCoreTargetUpCommands(t *testing.T) {
+	t.Run("up --protected targets core 33 and cloud 3", func(t *testing.T) {
+		backend := &fakeBackend{statuses: map[migrationScope][]statusResult{
+			scopeCore: {
+				{status: migrationStatus{Current: 29, Head: 33, Pending: []int64{30, 31, 32, 33}}},
+				{status: migrationStatus{Current: 33, Head: 33}},
+			},
+			scopeCloud: {
+				{status: migrationStatus{Current: 0, Head: 3, Pending: []int64{1, 3}}},
+				{status: migrationStatus{Current: 3, Head: 3}},
+			},
+		}}
+		_, err := runFake(t, []string{"up", "--protected"}, backend)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		wantCalls := []string{"status:core", "status:cloud", "up:core:33", "up:cloud:3", "status:core", "status:cloud", "close"}
+		if !reflect.DeepEqual(backend.calls, wantCalls) {
+			t.Fatalf("calls = %#v, want %#v", backend.calls, wantCalls)
+		}
+	})
+
+	t.Run("up --core-target=33 targets core 33 and cloud 3", func(t *testing.T) {
+		backend := &fakeBackend{statuses: map[migrationScope][]statusResult{
+			scopeCore: {
+				{status: migrationStatus{Current: 29, Head: 33, Pending: []int64{30, 31, 32, 33}}},
+				{status: migrationStatus{Current: 33, Head: 33}},
+			},
+			scopeCloud: {
+				{status: migrationStatus{Current: 3, Head: 3}},
+				{status: migrationStatus{Current: 3, Head: 3}},
+			},
+		}}
+		_, err := runFake(t, []string{"up", "--core-target=33"}, backend)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		wantCalls := []string{"status:core", "status:cloud", "up:core:33", "status:core", "status:cloud", "close"}
+		if !reflect.DeepEqual(backend.calls, wantCalls) {
+			t.Fatalf("calls = %#v, want %#v", backend.calls, wantCalls)
+		}
+	})
+
+	t.Run("up --core-target rejects above 33", func(t *testing.T) {
+		backend := &fakeBackend{statuses: map[migrationScope][]statusResult{
+			scopeCore: {{status: migrationStatus{Current: 33, Head: 34, Pending: []int64{34}}}},
+		}}
+		_, err := runFake(t, []string{"up", "--scope", "core", "--core-target", "34"}, backend)
+		if err == nil || !strings.Contains(err.Error(), "exceeds compiled runtime maximum 33") {
+			t.Fatalf("run() error = %v, want max 33 refusal", err)
+		}
+	})
+
+	t.Run("reject invalid protected and core-target flag combinations", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"up", "--protected=true"},
+			{"up", "--to", "33", "--core-target", "33"},
+			{"up", "--scope", "cloud", "--core-target", "33"},
+			{"status", "--protected"},
+			{"down", "--scope", "core", "--steps", "1", "--protected"},
+		} {
+			if _, err := parseCommand(args); err == nil {
+				t.Fatalf("parseCommand(%v) succeeded, want rejection", args)
+			}
+		}
+	})
+
+	t.Run("compiled schema window forbids --protected and --core-target", func(t *testing.T) {
+		old := startup.CompiledSchemaWindow
+		t.Cleanup(func() { startup.CompiledSchemaWindow = old })
+		startup.CompiledSchemaWindow = "2:29:30"
+		for _, args := range [][]string{
+			{"up", "--scope", "core", "--protected"},
+			{"up", "--scope", "core", "--core-target", "33"},
+		} {
+			opened := false
+			err := run(context.Background(), args, io.Discard, func() (migrationBackend, error) {
+				opened = true
+				return nil, nil
+			})
+			if err == nil || opened {
+				t.Fatalf("%v: err=%v opened=%t", args, err, opened)
+			}
+		}
+	})
+}
+
+func TestProvisionRuntimeRoleCommand(t *testing.T) {
+	t.Run("default role and env password", func(t *testing.T) {
+		t.Setenv("NERVE_RUNTIME_DB_PASSWORD", "s3cr3t-runtime-pass!")
+		backend := &fakeBackend{}
+		out, err := runFake(t, []string{"provision-runtime-role"}, backend)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if out != "role=nerve_runtime status=provisioned\n" {
+			t.Fatalf("output = %q", out)
+		}
+		if strings.Contains(out, "s3cr3t") {
+			t.Fatal("password leaked to stdout")
+		}
+		if len(backend.provisioned) != 1 || backend.provisioned[0] != [2]string{"nerve_runtime", "s3cr3t-runtime-pass!"} {
+			t.Fatalf("provisioned = %#v", backend.provisioned)
+		}
+	})
+
+	t.Run("custom role and password file", func(t *testing.T) {
+		pwFile := filepath.Join(t.TempDir(), "db.pw")
+		if err := os.WriteFile(pwFile, []byte("file-pass-value\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		backend := &fakeBackend{}
+		out, err := runFake(t, []string{"provision-runtime-role", "--role", "nerve_worker_ro", "--password-file", pwFile}, backend)
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if out != "role=nerve_worker_ro status=provisioned\n" {
+			t.Fatalf("output = %q", out)
+		}
+		if len(backend.provisioned) != 1 || backend.provisioned[0] != [2]string{"nerve_worker_ro", "file-pass-value"} {
+			t.Fatalf("provisioned = %#v", backend.provisioned)
+		}
+	})
+
+	t.Run("missing password env refuses before opening backend", func(t *testing.T) {
+		t.Setenv("NERVE_RUNTIME_DB_PASSWORD", "")
+		opened := false
+		err := run(context.Background(), []string{"provision-runtime-role"}, io.Discard, func() (migrationBackend, error) {
+			opened = true
+			return nil, nil
+		})
+		if err == nil || opened {
+			t.Fatalf("err=%v opened=%t, want error without opening backend", err, opened)
+		}
+	})
+
+	t.Run("rejects invalid role identifiers and bad flag combinations", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"provision-runtime-role", "--role", "Bad-Name"},
+			{"provision-runtime-role", "--role", "postgres"},
+			{"provision-runtime-role", "--role", "pg_monitor"},
+			{"provision-runtime-role", "--role", "foo;DROP TABLE orgs;--"},
+			{"provision-runtime-role", "--password-env", "A", "--password-file", "/tmp/x"},
+			{"provision-runtime-role", "--scope", "core"},
+		} {
+			if _, err := parseCommand(args); err == nil {
+				t.Fatalf("parseCommand(%v) succeeded, want error", args)
+			}
+		}
+	})
+
+	t.Run("compiled schema window forbids provision-runtime-role", func(t *testing.T) {
+		old := startup.CompiledSchemaWindow
+		t.Cleanup(func() { startup.CompiledSchemaWindow = old })
+		startup.CompiledSchemaWindow = "2:29:30"
+		t.Setenv("NERVE_RUNTIME_DB_PASSWORD", "pw")
+		opened := false
+		err := run(context.Background(), []string{"provision-runtime-role"}, io.Discard, func() (migrationBackend, error) {
+			opened = true
+			return nil, nil
+		})
+		if err == nil || opened {
+			t.Fatalf("err=%v opened=%t, want compiled-window refusal", err, opened)
+		}
+	})
 }

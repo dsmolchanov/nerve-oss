@@ -9,6 +9,16 @@ import (
 type LocalAPIKey struct {
 	Token    string   `yaml:"token"`
 	InboxIDs []string `yaml:"inbox_ids"`
+	ActorID  string   `yaml:"actor_id"`
+	Role     string   `yaml:"role"`
+}
+
+type ApproverConfig struct {
+	ActorID      string   `yaml:"actor_id"`
+	KeyFile      string   `yaml:"key_file"`
+	SecretEnv    string   `yaml:"secret_env"`
+	InboxIDs     []string `yaml:"inbox_ids"`
+	CanReconcile bool     `yaml:"can_reconcile"`
 }
 
 func (cfg Config) ValidateSelfhost() error {

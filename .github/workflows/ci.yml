@@ -171,3 +171,48 @@ jobs:
           NM_REQUIRE_DB: "1"
           NM_TEST_DB_DSN: postgres://neuralmail:neuralmail@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/neuralmail?sslmode=disable
         run: go test -race ./internal/emailtransport/providers/hybrid ./cmd/neuralmail -count=1
+
+  approval-gate-pg16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: neuralmail
+          POSTGRES_PASSWORD: neuralmail
+          POSTGRES_DB: neuralmail
+        ports:
+          - 5432
+        options: >-
+          --health-cmd="pg_isready -U neuralmail"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.13"
+      - name: Verify approval-gate zero-skip checker unit tests
+        run: python3 -m unittest scripts/ci/test_verify_approval_gate_tests.py
+      # NERVE_REQUIRE_PG_TESTS and NM_REQUIRE_DB convert any Postgres unavailability
+      # into t.Fatalf; verify_approval_gate_tests.py enforces zero failures, zero skips,
+      # and explicit Action=="pass" for every required test in the manifest.
+      - name: Run mandatory approval-gate PG16 test suite with zero-skip verification
+        env:
+          NERVE_REQUIRE_PG_TESTS: "1"
+          NM_REQUIRE_DB: "1"
+          NM_TEST_DB_DSN: postgres://neuralmail:neuralmail@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/neuralmail?sslmode=disable
+        run: |
+          set -o pipefail
+          go test -race -count=1 -json \
+            ./internal/approval \
+            ./internal/localauth \
+            ./internal/config \
+            ./internal/startup \
+            ./cmd/nerve-migrate \
+            ./internal/store | tee approval-gate-pg16.jsonl
+          python3 scripts/ci/verify_approval_gate_tests.py \
+            --manifest scripts/ci/approval_gate_required_tests.txt \
+            approval-gate-pg16.jsonl
