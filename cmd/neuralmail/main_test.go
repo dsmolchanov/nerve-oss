@@ -332,3 +332,144 @@ func TestPartialSeedDoesNotWriteSuccessMarker(t *testing.T) {
 		t.Fatalf("partial seed marker: %v", err)
 	}
 }
+
+func TestSeedMarkerPath(t *testing.T) {
+	tests := []struct {
+		name        string
+		smtpHost    string
+		envOverride string
+		want        string
+	}{
+		{
+			name:     "default empty host uses mailpit marker",
+			smtpHost: "",
+			want:     "/tmp/nerve-seed.done",
+		},
+		{
+			name:     "mailpit host uses mailpit marker",
+			smtpHost: "mailpit",
+			want:     "/tmp/nerve-seed.done",
+		},
+		{
+			name:     "localhost uses mailpit marker",
+			smtpHost: "localhost",
+			want:     "/tmp/nerve-seed.done",
+		},
+		{
+			name:     "stalwart host uses full marker",
+			smtpHost: "stalwart",
+			want:     "/tmp/nerve-seed-full.done",
+		},
+		{
+			name:     "stalwart host is case-insensitive and trimmed",
+			smtpHost: "  StAlWaRt \t",
+			want:     "/tmp/nerve-seed-full.done",
+		},
+		{
+			name:        "env override wins for mailpit",
+			smtpHost:    "mailpit",
+			envOverride: " /tmp/custom-seed.done ",
+			want:        "/tmp/custom-seed.done",
+		},
+		{
+			name:        "env override wins for stalwart",
+			smtpHost:    "stalwart",
+			envOverride: "/tmp/custom-full.done",
+			want:        "/tmp/custom-full.done",
+		},
+		{
+			name:        "whitespace-only override falls back to host default",
+			smtpHost:    "stalwart",
+			envOverride: "   \t\n ",
+			want:        "/tmp/nerve-seed-full.done",
+		},
+		{
+			name:        "nul byte in override is rejected and falls back to host default",
+			smtpHost:    "mailpit",
+			envOverride: "/tmp/bad\x00marker.done",
+			want:        "/tmp/nerve-seed.done",
+		},
+		{
+			name:        "nul byte in override falls back to stalwart marker when stalwart",
+			smtpHost:    "stalwart",
+			envOverride: "/tmp/bad\x00marker.done",
+			want:        "/tmp/nerve-seed-full.done",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{}
+			cfg.SMTP.Host = tc.smtpHost
+			if got := seedMarkerPath(cfg, tc.envOverride); got != tc.want {
+				t.Fatalf("seedMarkerPath(host=%q, override=%q) = %q, want %q", tc.smtpHost, tc.envOverride, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSendSMTPEmitsRFC5322MessageIDAndDate(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captured strings.Builder
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		reply := func(s string) { _, _ = io.WriteString(conn, s+"\r\n") }
+		reply("220 localhost ESMTP")
+		scan := bufio.NewScanner(conn)
+		inData := false
+		for scan.Scan() {
+			line := scan.Text()
+			if inData {
+				if line == "." {
+					inData = false
+					reply("250 accepted")
+					continue
+				}
+				captured.WriteString(line)
+				captured.WriteByte('\n')
+				continue
+			}
+			switch strings.Fields(line)[0] {
+			case "EHLO", "HELO":
+				reply("250 localhost")
+			case "MAIL", "RCPT":
+				reply("250 OK")
+			case "DATA":
+				reply("354 send message")
+				inData = true
+			case "QUIT":
+				reply("221 bye")
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { _ = listener.Close(); <-done })
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{}
+	cfg.SMTP.Host = host
+	cfg.SMTP.Port, _ = strconv.Atoi(port)
+	cfg.SMTP.From = "dev@local.nerve.email"
+	if err := sendSMTP(cfg, "Demo thread", "Hello"); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	raw := captured.String()
+	if !strings.Contains(raw, "Message-ID: <") || !strings.Contains(raw, "@local.nerve.email>\n") {
+		t.Fatalf("missing RFC 5322 Message-ID header in:\n%s", raw)
+	}
+	if !strings.Contains(raw, "Date: ") {
+		t.Fatalf("missing Date header in:\n%s", raw)
+	}
+}

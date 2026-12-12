@@ -19,6 +19,8 @@ type Email struct {
 	CC          []store.Participant
 	ReceivedAt  time.Time
 	InternetMsg string
+	InReplyTo   string
+	References  []string
 }
 
 type Client interface {
@@ -63,6 +65,8 @@ func messageFromEmail(email Email) store.Message {
 		ProviderMessageID: email.ID,
 		ProviderThreadID:  email.ThreadID,
 		InternetMessageID: email.InternetMsg,
+		InReplyTo:         email.InReplyTo,
+		References:        email.References,
 		From:              email.From,
 		To:                email.To,
 		CC:                email.CC,

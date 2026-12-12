@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"neuralmail/internal/config"
@@ -1080,8 +1081,112 @@ func TestEmailGetUsesFirstMessageID(t *testing.T) {
 	if len(emails) != 1 {
 		t.Fatalf("expected one email, got %d", len(emails))
 	}
-	if emails[0].InternetMsg != "first@example.test" {
-		t.Fatalf("expected first RFC messageId, got %q", emails[0].InternetMsg)
+	if emails[0].InternetMsg != "<first@example.test>" {
+		t.Fatalf("expected first RFC 5322 messageId, got %q", emails[0].InternetMsg)
+	}
+}
+
+func TestEmailGetNormalizesJMAPThreadingMessageIDs(t *testing.T) {
+	client := newJMAPTestClient(t, func(w http.ResponseWriter, method string, args map[string]any) {
+		if method != "Email/get" {
+			t.Errorf("expected Email/get, got %q", method)
+		}
+		props := map[string]bool{}
+		if list, ok := args["properties"].([]any); ok {
+			for _, item := range list {
+				if name, ok := item.(string); ok {
+					props[name] = true
+				}
+			}
+		}
+		for _, required := range []string{"messageId", "inReplyTo", "references"} {
+			if !props[required] {
+				t.Errorf("Email/get must request %q", required)
+			}
+		}
+		writeJMAPTestResponse(t, w, method, map[string]any{
+			"list": []any{
+				map[string]any{
+					"id":         "email-1",
+					"messageId":  []any{"leaf@example.test"},
+					"inReplyTo":  []any{"parent@example.test"},
+					"references": []any{"root@example.test", "<parent@example.test>", "bad\r\nheader", "a<b>@x"},
+				},
+				map[string]any{
+					"id":         "email-2",
+					"messageId":  []any{"<already@example.test>"},
+					"inReplyTo":  []any{"<<double@example.test>>"},
+					"references": []any{"<bad@x>\n", "space id@example.test"},
+				},
+			},
+		})
+	})
+
+	emails, err := client.emailGet(context.Background(), []string{"email-1", "email-2"})
+	if err != nil {
+		t.Fatalf("email get: %v", err)
+	}
+	if len(emails) != 2 {
+		t.Fatalf("expected two emails, got %d", len(emails))
+	}
+
+	if emails[0].InternetMsg != "<leaf@example.test>" {
+		t.Fatalf("email-1 InternetMsg = %q, want <leaf@example.test>", emails[0].InternetMsg)
+	}
+	if emails[0].InReplyTo != "<parent@example.test>" {
+		t.Fatalf("email-1 InReplyTo = %q, want <parent@example.test>", emails[0].InReplyTo)
+	}
+	wantRefs := []string{"<root@example.test>", "<parent@example.test>"}
+	if len(emails[0].References) != len(wantRefs) || emails[0].References[0] != wantRefs[0] || emails[0].References[1] != wantRefs[1] {
+		t.Fatalf("email-1 References = %#v, want %#v", emails[0].References, wantRefs)
+	}
+	stored := messageFromEmail(emails[0])
+	if stored.InternetMessageID != "<leaf@example.test>" || stored.InReplyTo != "<parent@example.test>" || len(stored.References) != 2 {
+		t.Fatalf("messageFromEmail lost threading fields: %+v", stored)
+	}
+
+	if emails[1].InternetMsg != "<already@example.test>" {
+		t.Fatalf("email-2 InternetMsg = %q, want <already@example.test>", emails[1].InternetMsg)
+	}
+	if emails[1].InReplyTo != "" {
+		t.Fatalf("email-2 malformed InReplyTo was accepted: %q", emails[1].InReplyTo)
+	}
+	if len(emails[1].References) != 0 {
+		t.Fatalf("email-2 malformed References were accepted: %#v", emails[1].References)
+	}
+}
+
+func TestFormatJMAPMessageIDMatrix(t *testing.T) {
+	maxInner := strings.Repeat("a", maxRFC5322MessageIDBytes-2)
+	overInner := strings.Repeat("a", maxRFC5322MessageIDBytes-1)
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"bare rfc8621 id", "abc-123@local.nerve.email", "<abc-123@local.nerve.email>"},
+		{"already bracketed", "<abc-123@local.nerve.email>", "<abc-123@local.nerve.email>"},
+		{"max line budget", maxInner, "<" + maxInner + ">"},
+		{"over line budget", overInner, ""},
+		{"empty", "", ""},
+		{"empty brackets", "<>", ""},
+		{"double brackets", "<<a@x>>", ""},
+		{"unbalanced open", "<a@x", ""},
+		{"unbalanced close", "a@x>", ""},
+		{"nested angle", "a<b>@x", ""},
+		{"header injection", "a@x\r\nBcc: victim@example.test", ""},
+		{"trailing newline", "<a@x>\n", ""},
+		{"leading space", " a@x", ""},
+		{"embedded space", "a b@x", ""},
+		{"nul byte", "a\x00b@x", ""},
+		{"non ascii", "абв@x", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatJMAPMessageID(tc.raw); got != tc.want {
+				t.Fatalf("formatJMAPMessageID(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
 }
 

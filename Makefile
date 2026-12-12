@@ -1,10 +1,13 @@
-.PHONY: up down logs seed seed-full mcp-test mcp-test-host selfhost-smoke hybrid-selfhost-smoke doctor build test lint run
+.PHONY: demo up down logs seed seed-full mcp-test mcp-test-host selfhost-smoke hybrid-selfhost-smoke doctor build test lint run
 
 CONFIG ?= configs/dev/host.yaml
 GOCACHE ?= /tmp/go-build
 GOPATH ?= /tmp/go
 GOMODCACHE ?= /tmp/go/pkg/mod
 GOENV = GOCACHE=$(GOCACHE) GOPATH=$(GOPATH) GOMODCACHE=$(GOMODCACHE)
+
+demo:
+	python3 scripts/selfhost/demo.py
 
 up:
 	docker compose up -d --build --wait

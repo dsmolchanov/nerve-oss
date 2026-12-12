@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+.nerve-demo/
 /backups/
 /output/
 /dist/
